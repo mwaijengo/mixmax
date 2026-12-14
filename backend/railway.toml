@@ -4,7 +4,6 @@ builder = "DOCKERFILE"
 dockerfilePath = "Dockerfile"
 
 [deploy]
-startCommand = "./start.sh"
-# No healthcheck until boot is stable — a failing check marks the deploy CRASHED.
+startCommand = "node src/server.js"
 restartPolicyType = "ON_FAILURE"
 restartPolicyMaxRetries = 10

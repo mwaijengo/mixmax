@@ -1,20 +1,18 @@
-FROM node:20-bookworm-slim
+FROM node:20-bookworm
 WORKDIR /app
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    python3 make g++ \
-    && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends python3 make g++ \
+  && rm -rf /var/lib/apt/lists/*
 
 COPY package*.json ./
-RUN npm ci --omit=dev
+RUN npm ci --omit=dev && npm rebuild better-sqlite3
 
 COPY src ./src
-COPY start.sh ./start.sh
-RUN chmod +x ./start.sh && mkdir -p /data
+RUN mkdir -p /data
 
 ENV NODE_ENV=production
-# Keep DB outside /app so a misconfigured volume on /app cannot hide node_modules/src.
 ENV DB_PATH=/data/mixmax.db
 
 EXPOSE 4000
-CMD ["./start.sh"]
+# Plain node — no shell script (avoids shebang/permission crashes on Railway).
+CMD ["node", "src/server.js"]

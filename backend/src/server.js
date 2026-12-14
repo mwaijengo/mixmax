@@ -1,3 +1,6 @@
+/* eslint-disable no-console */
+console.log('[boot] node', process.version, 'cwd=', process.cwd(), 'PORT=', process.env.PORT, 'DB_PATH=', process.env.DB_PATH);
+
 process.on('uncaughtException', (err) => {
   console.error('[uncaughtException]', err && err.stack ? err.stack : err);
   process.exit(1);
@@ -6,29 +9,42 @@ process.on('unhandledRejection', (err) => {
   console.error('[unhandledRejection]', err && err.stack ? err.stack : err);
 });
 
-try {
-  const config = require('./config');
-  const db = require('./db');
-  const app = require('./app');
-
-  // Seed an empty database on first boot so the app has content immediately.
-  const empty = db.prepare('SELECT COUNT(*) n FROM plans').get().n === 0;
-  if (empty) require('./seed').seed();
-
-  const server = app.listen(config.port, '0.0.0.0', () => {
-    console.log(`MixMax API on :${config.port} (${config.env}, payments=${config.payments.provider})`);
-    try {
-      require('./services/sportsSync').start();
-    } catch (err) {
-      console.error('[sports] failed to start (API still up):', err && err.stack ? err.stack : err);
-    }
-  });
-  server.on('error', (err) => {
-    console.error('[listen] failed:', err && err.stack ? err.stack : err);
+function load(label, path) {
+  try {
+    const mod = require(path);
+    console.log('[boot] loaded', label);
+    return mod;
+  } catch (err) {
+    console.error('[boot] FAILED loading', label, '-', err && err.stack ? err.stack : err);
     process.exit(1);
-  });
+  }
+}
+
+const config = load('config', './config');
+const db = load('db', './db');
+const app = load('app', './app');
+
+try {
+  const empty = db.prepare('SELECT COUNT(*) n FROM plans').get().n === 0;
+  if (empty) {
+    load('seed', './seed').seed();
+    console.log('[boot] seeded empty database');
+  }
 } catch (err) {
-  // Surface the real boot error in Railway logs (missing env, DB path, etc.)
-  console.error('[boot] failed:', err && err.stack ? err.stack : err);
+  console.error('[boot] seed check failed:', err && err.stack ? err.stack : err);
   process.exit(1);
 }
+
+const port = Number(config.port) || Number(process.env.PORT) || 4000;
+const server = app.listen(port, '0.0.0.0', () => {
+  console.log(`MixMax API on :${port} (${config.env}, payments=${config.payments.provider})`);
+  try {
+    require('./services/sportsSync').start();
+  } catch (err) {
+    console.error('[sports] failed to start (API still up):', err && err.stack ? err.stack : err);
+  }
+});
+server.on('error', (err) => {
+  console.error('[listen] failed:', err && err.stack ? err.stack : err);
+  process.exit(1);
+});
