@@ -9,11 +9,11 @@ COPY backend/package*.json ./
 RUN npm ci --omit=dev
 
 COPY backend/src ./src
+COPY backend/start.sh ./start.sh
+RUN chmod +x ./start.sh && mkdir -p /data
 
 ENV NODE_ENV=production
-ENV DB_PATH=/app/data/mixmax.db
-
-RUN mkdir -p /app/data
+ENV DB_PATH=/data/mixmax.db
 
 EXPOSE 4000
-CMD ["node", "src/server.js"]
+CMD ["./start.sh"]
