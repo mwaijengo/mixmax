@@ -9,6 +9,7 @@ const config = require('../config');
 const { requireAdmin, signAdmin, safeEqual } = require('../middleware/auth');
 const { grantPlan, activeSubscription } = require('../services/subscription');
 const { settle } = require('./payments');
+const appSettings = require('../services/appSettings');
 
 const r = express.Router();
 
@@ -50,7 +51,8 @@ const TABLES = {
   channels: {
     pk: 'id',
     cols: ['slug', 'name', 'thumb_style', 'logo_url', 'category_id', 'is_featured', 'is_free', 'is_active', 'is_live', 'sort',
-      'stream_url', 'stream_format', 'drm_type', 'drm_license_url', 'drm_keys', 'referer', 'origin', 'user_agent'],
+      'stream_url', 'stream_format', 'drm_type', 'drm_license_url', 'drm_keys', 'referer', 'origin', 'user_agent',
+      'extra_headers', 'player_engine'],
   },
   banners: { pk: 'id', cols: ['title', 'subtitle', 'image_url', 'cta_label', 'channel_id', 'sort', 'is_active'] },
   leagues: { pk: 'id', cols: ['id', 'name', 'country', 'logo_url', 'sort'] },
@@ -70,7 +72,11 @@ function clean(table, body) {
   return out;
 }
 
-const ENUMS = { stream_format: ['auto', 'hls', 'dash', 'other'], drm_type: ['none', 'clearkey', 'widevine'] };
+const ENUMS = {
+  stream_format: ['auto', 'hls', 'dash', 'other'],
+  drm_type: ['none', 'clearkey', 'widevine'],
+  player_engine: ['default', 'exo', 'basic'],
+};
 
 /** Rejects channel values the player could not use. Throws Error with an admin-facing message. */
 function checkChannel(d) {
@@ -82,6 +88,13 @@ function checkChannel(d) {
     if (d[k] === undefined || d[k] === null) continue;
     d[k] = String(d[k]).trim() || null;
     if (d[k] && !/^https?:\/\//i.test(d[k])) throw new Error(`${k} must start with http:// or https://`);
+  }
+  if (d.extra_headers !== undefined && d.extra_headers !== null) {
+    const lines = String(d.extra_headers).split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    for (const l of lines) {
+      if (!/^[A-Za-z0-9-]+\s*:\s*\S/.test(l)) throw new Error(`Header line "${l}" must look like  Name: value`);
+    }
+    d.extra_headers = lines.join('\n') || null;
   }
   if (d.drm_keys !== undefined && d.drm_keys !== null) {
     const pairs = String(d.drm_keys).split(/[\s,]+/).filter(Boolean);
@@ -147,9 +160,13 @@ r.post('/stream-check', async (req, res) => {
   const url = String(req.body?.url || '').trim();
   if (!/^https?:\/\//i.test(url)) return res.status(400).json({ error: 'Enter a link that starts with http:// or https://' });
   const headers = {};
+  for (const line of String(req.body?.extra_headers || '').split('\n')) {
+    const i = line.indexOf(':');
+    if (i > 0) headers[line.slice(0, i).trim()] = line.slice(i + 1).trim();
+  }
   if (req.body?.referer) headers.Referer = String(req.body.referer);
   if (req.body?.origin) headers.Origin = String(req.body.origin);
-  headers['User-Agent'] = String(req.body?.user_agent || '') || 'MixMax/1.0 (Android)';
+  headers['User-Agent'] = String(req.body?.user_agent || '') || appSettings.get('player').userAgent;
   const started = Date.now();
   try {
     const resp = await fetch(url, { headers, redirect: 'follow', signal: AbortSignal.timeout(10_000) });
@@ -205,11 +222,30 @@ function inspectManifest(text) {
   return { kind: 'unknown', variants: [], encryption: null };
 }
 
+/* Player and payment settings (see services/appSettings.js). GET returns current values and defaults. */
+r.get('/settings/:section', (req, res) => {
+  const d = appSettings.DEFAULTS[req.params.section];
+  if (!d) return res.status(404).json({ error: 'not found' });
+  const extra = req.params.section === 'payments'
+    ? { providers: require('../payments').PROVIDERS, envProvider: config.payments.provider, activeProvider: appSettings.paymentProviderName() }
+    : {};
+  res.json({ values: appSettings.get(req.params.section), defaults: d, ...extra });
+});
+r.put('/settings/:section', (req, res) => {
+  if (!appSettings.DEFAULTS[req.params.section]) return res.status(404).json({ error: 'not found' });
+  try {
+    res.json({ values: appSettings.save(req.params.section, req.body) });
+  } catch (e) {
+    res.status(400).json({ error: e.message });
+  }
+});
+
 /* App config: whatsapp, support phone, version, apk url, about, terms... */
-r.get('/config', (_req, res) => res.json(db.prepare('SELECT * FROM app_config').all()));
+r.get('/config', (_req, res) => res.json(db.prepare("SELECT * FROM app_config WHERE key NOT IN ('player', 'payments')").all()));
 r.put('/config', (req, res) => {
   const up = db.prepare('INSERT INTO app_config (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value');
-  const tx = db.transaction((obj) => { for (const [k, v] of Object.entries(obj)) up.run(k, JSON.stringify(v)); });
+  // player / payments are saved through /settings so they are validated.
+  const tx = db.transaction((obj) => { for (const [k, v] of Object.entries(obj)) if (!appSettings.DEFAULTS[k]) up.run(k, JSON.stringify(v)); });
   tx(req.body || {});
   res.json({ ok: true });
 });

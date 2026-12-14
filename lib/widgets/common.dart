@@ -28,16 +28,16 @@ class BrandHeader extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Padding(
-      padding: const EdgeInsets.fromLTRB(20, 12, 20, 12),
+      padding: const EdgeInsets.fromLTRB(16, 10, 16, 8),
       child: Row(
         children: [
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                const MixMaxLogo(size: 38),
-                const SizedBox(height: 4),
-                Text(subtitle, style: const TextStyle(fontSize: 19, fontWeight: FontWeight.w500)),
+                const MixMaxLogo(size: 26),
+                const SizedBox(height: 2),
+                Text(subtitle, style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w500, color: MX.textDim)),
               ],
             ),
           ),
@@ -54,12 +54,12 @@ class LiveBadge extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Container(
-      padding: EdgeInsets.symmetric(horizontal: small ? 7 : 10, vertical: small ? 3 : 4),
+      padding: EdgeInsets.symmetric(horizontal: small ? 6 : 8, vertical: small ? 2 : 3),
       decoration: BoxDecoration(color: MX.live, borderRadius: BorderRadius.circular(20)),
       child: Row(mainAxisSize: MainAxisSize.min, children: [
-        Container(width: small ? 6 : 8, height: small ? 6 : 8, decoration: const BoxDecoration(color: Colors.white, shape: BoxShape.circle)),
-        const SizedBox(width: 4),
-        Text('LIVE', style: TextStyle(color: Colors.white, fontSize: small ? 10 : 12, fontWeight: FontWeight.w500)),
+        Container(width: small ? 5 : 6, height: small ? 5 : 6, decoration: const BoxDecoration(color: Colors.white, shape: BoxShape.circle)),
+        const SizedBox(width: 3),
+        Text('LIVE', style: TextStyle(color: Colors.white, fontSize: small ? 8.5 : 10.5, fontWeight: FontWeight.w600)),
       ]),
     );
   }
@@ -107,9 +107,9 @@ class ChannelLogo extends StatelessWidget {
         fit: BoxFit.scaleDown,
         child: RichText(
           text: TextSpan(children: [
-            TextSpan(text: main, style: TextStyle(color: color, fontSize: 30, fontWeight: FontWeight.w900, fontStyle: FontStyle.italic, letterSpacing: -0.5)),
+            TextSpan(text: main, style: TextStyle(color: color, fontSize: 22, fontWeight: FontWeight.w900, fontStyle: FontStyle.italic, letterSpacing: -0.5)),
             if (rest.isNotEmpty)
-              TextSpan(text: ' $rest', style: const TextStyle(color: Colors.white, fontSize: 22, fontWeight: FontWeight.w800)),
+              TextSpan(text: ' $rest', style: const TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.w800)),
           ]),
         ),
       ),
@@ -153,34 +153,34 @@ class ChannelCard extends StatelessWidget {
           child: Stack(
             children: [
               Padding(
-                padding: EdgeInsets.fromLTRB(8 * k, 28 * k, 8 * k, 10 * k),
+                padding: EdgeInsets.fromLTRB(8 * k, 24 * k, 8 * k, 8 * k),
                 child: Column(
                   mainAxisAlignment: MainAxisAlignment.center,
                   children: [
-                    Expanded(child: Center(child: ChannelLogo(channel: channel, height: (compact ? 36 : 56) * k))),
-                    SizedBox(height: 6 * k),
+                    Expanded(child: Center(child: ChannelLogo(channel: channel, height: (compact ? 30 : 40) * k))),
+                    SizedBox(height: 5 * k),
                     Text(channel.name,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         textAlign: TextAlign.center,
-                        style: TextStyle(fontSize: (compact ? 13 : 14) * k, fontWeight: FontWeight.w400)),
+                        style: TextStyle(fontSize: (compact ? 11 : 11.5) * k, fontWeight: FontWeight.w500, color: const Color(0xFFEAEAEF))),
                   ],
                 ),
               ),
               if (channel.isLive)
                 Positioned(
-                  top: 8 * k,
-                  right: 8 * k,
-                  child: Transform.scale(scale: k.clamp(0.9, 1.5), alignment: Alignment.topRight, child: const LiveBadge()),
+                  top: 7 * k,
+                  right: 7 * k,
+                  child: Transform.scale(scale: k.clamp(0.85, 1.35), alignment: Alignment.topRight, child: const LiveBadge()),
                 ),
               if (channel.isFree)
                 Positioned(
-                  top: 8 * k,
-                  left: 8 * k,
+                  top: 7 * k,
+                  left: 7 * k,
                   child: Container(
-                    padding: EdgeInsets.symmetric(horizontal: 6 * k, vertical: 2 * k),
-                    decoration: BoxDecoration(color: Colors.green.shade700, borderRadius: BorderRadius.circular(8 * k)),
-                    child: Text('BURE', style: TextStyle(fontSize: 9 * k, fontWeight: FontWeight.w500)),
+                    padding: EdgeInsets.symmetric(horizontal: 5 * k, vertical: 2 * k),
+                    decoration: BoxDecoration(color: Colors.green.shade700, borderRadius: BorderRadius.circular(6 * k)),
+                    child: Text('BURE', style: TextStyle(fontSize: 8 * k, fontWeight: FontWeight.w600)),
                   ),
                 ),
             ],
@@ -198,15 +198,19 @@ class SectionHeader extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Padding(
-      padding: const EdgeInsets.fromLTRB(20, 18, 12, 10),
+      padding: const EdgeInsets.fromLTRB(14, 14, 8, 6),
       child: Row(children: [
-        Expanded(child: Text(title, style: const TextStyle(fontSize: 22, fontWeight: FontWeight.w500))),
+        Container(width: 3, height: 15, decoration: BoxDecoration(color: MX.orange, borderRadius: BorderRadius.circular(2))),
+        const SizedBox(width: 8),
+        Expanded(child: Text(title, style: const TextStyle(fontSize: 15.5, fontWeight: FontWeight.w600, letterSpacing: -0.2))),
         if (onSeeAll != null)
           TextButton(
             onPressed: onSeeAll,
+            style: TextButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4), minimumSize: Size.zero, tapTargetSize: MaterialTapTargetSize.shrinkWrap),
             child: const Row(mainAxisSize: MainAxisSize.min, children: [
-              Text('Zote', style: TextStyle(color: MX.orange, fontSize: 18, fontWeight: FontWeight.w500)),
-              Icon(Icons.chevron_right, color: MX.orange, size: 28),
+              Text('Zote', style: TextStyle(color: MX.orange, fontSize: 13, fontWeight: FontWeight.w600)),
+              SizedBox(width: 2),
+              Icon(Icons.chevron_right, color: MX.orange, size: 18),
             ]),
           ),
       ]),
@@ -240,13 +244,13 @@ class ErrorView extends StatelessWidget {
   Widget build(BuildContext context) {
     return Center(
       child: Padding(
-        padding: const EdgeInsets.all(32),
+        padding: const EdgeInsets.all(28),
         child: Column(mainAxisSize: MainAxisSize.min, children: [
-          const Icon(Icons.wifi_off_rounded, size: 56, color: MX.textDim),
-          const SizedBox(height: 12),
-          Text(message, textAlign: TextAlign.center, style: const TextStyle(color: MX.textDim, fontSize: 15)),
-          const SizedBox(height: 18),
-          ElevatedButton.icon(onPressed: onRetry, icon: const Icon(Icons.refresh), label: const Text('Jaribu Tena')),
+          const Icon(Icons.wifi_off_rounded, size: 42, color: MX.textDim),
+          const SizedBox(height: 10),
+          Text(message, textAlign: TextAlign.center, style: const TextStyle(color: MX.textDim, fontSize: 13.5)),
+          const SizedBox(height: 16),
+          ElevatedButton.icon(onPressed: onRetry, icon: const Icon(Icons.refresh, size: 18), label: const Text('Jaribu Tena')),
         ]),
       ),
     );
@@ -255,8 +259,10 @@ class ErrorView extends StatelessWidget {
 
 /// Mobile-money network tile (text wordmarks; swap for licensed logo assets if you have them).
 class NetworkTile extends StatelessWidget {
-  const NetworkTile({super.key, required this.id, required this.selected, required this.onTap});
+  const NetworkTile({super.key, required this.id, required this.selected, required this.onTap, this.label});
   final String id;
+  /// Name from the server, used for networks without a built-in logo.
+  final String? label;
   final bool selected;
   final VoidCallback onTap;
 
@@ -268,23 +274,24 @@ class NetworkTile extends StatelessWidget {
       'mpesa' => _word([('m-', const Color(0xFFE60000)), ('pesa', const Color(0xFFE60000))], icon: Icons.phone_android, iconColor: const Color(0xFF4CAF50)),
       'airtel' => _word([('airtel', const Color(0xFFE40000))], sub: 'money'),
       'tigo' => _word([('tigo', const Color(0xFF00377B)), (' pesa', const Color(0xFFF5B400))]),
-      _ => _word([('halo', const Color(0xFF1B3A8C)), ('pesa', const Color(0xFFF39200))]),
+      'halopesa' => _word([('halo', const Color(0xFF1B3A8C)), ('pesa', const Color(0xFFF39200))]),
+      _ => _word([(this.label ?? names[id] ?? id, const Color(0xFF222222))]),
     };
     return GestureDetector(
       onTap: onTap,
       child: AnimatedContainer(
         duration: const Duration(milliseconds: 150),
-        height: 64,
+        height: 50,
         padding: const EdgeInsets.symmetric(horizontal: 6),
         decoration: BoxDecoration(
           color: Colors.white,
-          borderRadius: BorderRadius.circular(14),
-          border: Border.all(color: selected ? MX.orange : Colors.transparent, width: 3),
-          boxShadow: selected ? [BoxShadow(color: MX.orange.withAlpha(110), blurRadius: 12)] : null,
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: selected ? MX.orange : Colors.transparent, width: 2.5),
+          boxShadow: selected ? [BoxShadow(color: MX.orange.withAlpha(110), blurRadius: 10)] : null,
         ),
         child: Stack(children: [
           Center(child: FittedBox(fit: BoxFit.scaleDown, child: label)),
-          if (selected) const Positioned(right: 0, top: 2, child: Icon(Icons.check_circle, color: MX.orange, size: 16)),
+          if (selected) const Positioned(right: 0, top: 2, child: Icon(Icons.check_circle, color: MX.orange, size: 14)),
         ]),
       ),
     );
@@ -292,13 +299,13 @@ class NetworkTile extends StatelessWidget {
 
   Widget _word(List<(String, Color)> parts, {String? sub, IconData? icon, Color? iconColor}) {
     return Column(mainAxisSize: MainAxisSize.min, children: [
-      if (icon != null) Icon(icon, color: iconColor, size: 18),
+      if (icon != null) Icon(icon, color: iconColor, size: 14),
       RichText(
         text: TextSpan(
-          children: [for (final p in parts) TextSpan(text: p.$1, style: TextStyle(color: p.$2, fontSize: 20, fontWeight: FontWeight.w800))],
+          children: [for (final p in parts) TextSpan(text: p.$1, style: TextStyle(color: p.$2, fontSize: 15, fontWeight: FontWeight.w800))],
         ),
       ),
-      if (sub != null) Text(sub, style: const TextStyle(color: Color(0xFFE40000), fontSize: 11, fontWeight: FontWeight.w600, height: 0.9)),
+      if (sub != null) Text(sub, style: const TextStyle(color: Color(0xFFE40000), fontSize: 9.5, fontWeight: FontWeight.w600, height: 0.9)),
     ]);
   }
 }

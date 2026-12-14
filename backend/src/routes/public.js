@@ -4,6 +4,7 @@ const config = require('../config');
 const S = require('../services/serializers');
 const { signUser, requireUser, optionalUser } = require('../middleware/auth');
 const { activeSubscription } = require('../services/subscription');
+const appSettings = require('../services/appSettings');
 
 const r = express.Router();
 
@@ -42,11 +43,16 @@ r.patch('/me', requireUser, (req, res) => {
 
 /* ---------- Config ---------- */
 r.get('/config', (_req, res) => {
-  const rows = db.prepare('SELECT key, value FROM app_config').all();
+  const rows = db.prepare("SELECT key, value FROM app_config WHERE key NOT IN ('player', 'payments')").all();
   const out = {};
   for (const { key, value } of rows) {
     try { out[key] = JSON.parse(value); } catch { out[key] = value; }
   }
+  // Always complete, so the app never depends on values built into it.
+  out.player = appSettings.get('player');
+  const pay = appSettings.get('payments');
+  delete pay.provider; // server-side only
+  out.payments = pay;
   res.json(out);
 });
 
@@ -90,7 +96,8 @@ r.get('/channels/:id/stream', requireUser, (req, res) => {
   const stream = S.stream(row);
   if (!stream) return res.status(503).json({ error: 'no_stream', message: 'Kituo hiki hakipatikani kwa sasa' });
   // `streams` keeps app versions from before the single-link change working (plain links only).
-  res.json({ channel: S.channel(row), stream, streams: [{ label: 'Auto', url: stream.url }] });
+  // `player` is sent with every play, so playback fixes from the admin reach users immediately.
+  res.json({ channel: S.channel(row), stream, player: S.playerFor(row, appSettings.get('player')), streams: [{ label: 'Auto', url: stream.url }] });
 });
 
 r.get('/channels/:id/live-match', (req, res) => {

@@ -5,7 +5,8 @@ const db = require('../db');
 const config = require('../config');
 const S = require('../services/serializers');
 const { requireUser } = require('../middleware/auth');
-const { getProvider, NETWORKS, normalizePhone } = require('../payments');
+const { getProvider, enabledNetworks, normalizePhone } = require('../payments');
+const appSettings = require('../services/appSettings');
 const { grantPlan } = require('../services/subscription');
 
 const r = express.Router();
@@ -25,15 +26,21 @@ const initiateLimiter = rateLimit({ windowMs: 60_000, limit: 5, standardHeaders:
 
 r.post('/', requireUser, initiateLimiter, async (req, res) => {
   const { planId, network, phone, name } = req.body || {};
+  const ps = appSettings.get('payments');
+  if (!ps.enabled) return res.status(503).json({ error: 'payments_disabled', message: ps.disabledMessage });
   const plan = db.prepare('SELECT * FROM plans WHERE id = ? AND is_active = 1').get(planId);
   if (!plan) return res.status(400).json({ error: 'Chagua kifurushi' });
-  if (!NETWORKS.includes(network)) return res.status(400).json({ error: 'Chagua mtandao wa malipo' });
+  if (!enabledNetworks().includes(network)) return res.status(400).json({ error: 'Chagua mtandao wa malipo' });
   const msisdn = normalizePhone(phone);
   if (!msisdn) return res.status(400).json({ error: 'Namba ya simu si sahihi' });
   const payerName = String(name || '').trim().slice(0, 80);
   if (!payerName) return res.status(400).json({ error: 'Andika jina lako' });
 
-  const provider = getProvider();
+  let provider;
+  try { provider = getProvider(); } catch (e) {
+    console.error('[payments]', e.message);
+    return res.status(503).json({ error: 'Malipo hayapatikani kwa sasa. Jaribu tena baadaye.' });
+  }
   const reference = 'MX' + Date.now().toString(36).toUpperCase() + crypto.randomBytes(3).toString('hex').toUpperCase();
   const info = db.prepare(`INSERT INTO payments (reference, user_id, plan_id, amount, network, phone, payer_name, provider)
                            VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
@@ -70,7 +77,7 @@ r.get('/:reference', requireUser, async (req, res) => {
   // Ask the provider for the latest status while we wait for USSD (covers localhost, where webhooks cannot reach us).
   if (row.status === 'pending') {
     try {
-      const provider = getProvider();
+      const provider = getProvider(row.provider); // the provider this payment started with
       if (typeof provider.checkStatus === 'function') {
         const result = await provider.checkStatus(row);
         if (result) {
@@ -83,8 +90,9 @@ r.get('/:reference', requireUser, async (req, res) => {
     }
   }
 
-  // Pending payments older than 10 minutes are considered abandoned.
-  if (row.status === 'pending' && Date.now() - new Date(row.created_at + 'Z').getTime() > 10 * 60_000) {
+  // Pending payments older than the admin's limit (default 10 minutes) are considered abandoned.
+  const expireMs = appSettings.get('payments').expireMinutes * 60_000;
+  if (row.status === 'pending' && Date.now() - new Date(row.created_at + 'Z').getTime() > expireMs) {
     settle({ reference: row.reference, success: false, message: 'Muda wa malipo umeisha' });
     row = db.prepare('SELECT * FROM payments WHERE id = ?').get(row.id);
   }
@@ -93,8 +101,9 @@ r.get('/:reference', requireUser, async (req, res) => {
 
 /** Provider webhook. AzamPay uses ?secret=; SonicPesa uses X-SonicPesa-Signature HMAC. */
 r.post('/callback/:provider', (req, res) => {
-  const provider = getProvider();
-  if (provider.name !== req.params.provider) return res.status(404).json({ error: 'unknown provider' });
+  // Any known provider may call back, so payments started before a provider switch still settle.
+  let provider;
+  try { provider = getProvider(req.params.provider); } catch { return res.status(404).json({ error: 'unknown provider' }); }
 
   if (typeof provider.verifyWebhook === 'function') {
     if (!provider.verifyWebhook(req)) return res.status(401).json({ error: 'unauthorized' });

@@ -312,4 +312,142 @@ class RemoteConfig {
   String get aboutText => s('aboutText');
   String get termsUrl => s('termsUrl');
   String get privacyUrl => s('privacyUrl');
+
+  PlayerSettings get player => PlayerSettings.fromJson(raw['player']);
+  PaymentSettings get payments => PaymentSettings.fromJson(raw['payments']);
+}
+
+int _int(dynamic v, int d) => v is num ? v.toInt() : int.tryParse('$v') ?? d;
+bool _bool(dynamic v, bool d) => v is bool ? v : d;
+String _str(dynamic v, String d) => v is String ? v : d;
+
+/// Player behaviour set from the admin (server). The defaults here are only used
+/// when the server can't be reached; they match the server's own defaults.
+class PlayerSettings {
+  final String engine; // exo | basic
+  final bool fallbackEngine;
+  final String userAgent;
+  final int retries;
+  final int retryDelaySeconds;
+  final int startTimeoutSeconds;
+  final bool liveStream;
+  final int minBufferMs, maxBufferMs, bufferForPlaybackMs, bufferForPlaybackAfterRebufferMs;
+  final int mediumMaxHeight;
+  final bool allowExternal;
+  final String errorMessage;
+  final String notice;
+
+  const PlayerSettings({
+    this.engine = 'exo',
+    this.fallbackEngine = true,
+    this.userAgent = 'MixMax/1.0 (Android)',
+    this.retries = 3,
+    this.retryDelaySeconds = 2,
+    this.startTimeoutSeconds = 25,
+    this.liveStream = true,
+    this.minBufferMs = 15000,
+    this.maxBufferMs = 50000,
+    this.bufferForPlaybackMs = 2500,
+    this.bufferForPlaybackAfterRebufferMs = 5000,
+    this.mediumMaxHeight = 540,
+    this.allowExternal = true,
+    this.errorMessage = 'Kituo hakipatikani kwa sasa. Jaribu tena baadaye.',
+    this.notice = '',
+  });
+
+  factory PlayerSettings.fromJson(dynamic raw) {
+    final j = raw is Map ? raw : const {};
+    const d = PlayerSettings();
+    return PlayerSettings(
+      engine: j['engine'] == 'basic' ? 'basic' : 'exo',
+      fallbackEngine: _bool(j['fallbackEngine'], d.fallbackEngine),
+      userAgent: _str(j['userAgent'], d.userAgent).trim().isEmpty ? d.userAgent : _str(j['userAgent'], d.userAgent),
+      retries: _int(j['retries'], d.retries),
+      retryDelaySeconds: _int(j['retryDelaySeconds'], d.retryDelaySeconds),
+      startTimeoutSeconds: _int(j['startTimeoutSeconds'], d.startTimeoutSeconds),
+      liveStream: _bool(j['liveStream'], d.liveStream),
+      minBufferMs: _int(j['minBufferMs'], d.minBufferMs),
+      maxBufferMs: _int(j['maxBufferMs'], d.maxBufferMs),
+      bufferForPlaybackMs: _int(j['bufferForPlaybackMs'], d.bufferForPlaybackMs),
+      bufferForPlaybackAfterRebufferMs: _int(j['bufferForPlaybackAfterRebufferMs'], d.bufferForPlaybackAfterRebufferMs),
+      mediumMaxHeight: _int(j['mediumMaxHeight'], d.mediumMaxHeight),
+      allowExternal: _bool(j['allowExternal'], d.allowExternal),
+      errorMessage: _str(j['errorMessage'], '').trim().isEmpty ? d.errorMessage : j['errorMessage'] as String,
+      notice: _str(j['notice'], ''),
+    );
+  }
+}
+
+class PayNetwork {
+  final String id;
+  final String name;
+  final List<String> prefixes;
+  const PayNetwork(this.id, this.name, this.prefixes);
+}
+
+/// Payment screen behaviour set from the admin (server).
+class PaymentSettings {
+  final bool enabled;
+  final String disabledMessage;
+  final List<PayNetwork> networks; // enabled ones only, in display order
+  final int pollSeconds;
+  final int waitSeconds;
+  final String waitMessage;
+  final String successMessage;
+  final String pendingMessage;
+  final String secureNote;
+  final String notice;
+
+  const PaymentSettings({
+    this.enabled = true,
+    this.disabledMessage = 'Malipo yamesimamishwa kwa muda. Jaribu tena baadaye.',
+    this.networks = const [
+      PayNetwork('mpesa', 'M-Pesa', ['074', '075', '076', '079']),
+      PayNetwork('airtel', 'Airtel Money', ['068', '069', '078']),
+      PayNetwork('tigo', 'Mixx by Yas', ['065', '067', '071', '077']),
+      PayNetwork('halopesa', 'HaloPesa', ['061', '062']),
+    ],
+    this.pollSeconds = 3,
+    this.waitSeconds = 180,
+    this.waitMessage = 'Tumetuma ombi la Tsh {amount} kwenda {network} ({phone}).\n\nWeka PIN yako kwenye simu kukamilisha malipo.',
+    this.successMessage = 'Hongera! Kifurushi chako kimewashwa.',
+    this.pendingMessage = 'Bado tunasubiri uthibitisho. Kifurushi kitawashwa malipo yakikamilika.',
+    this.secureNote = 'Malipo yako ni salama na ya uhakika',
+    this.notice = '',
+  });
+
+  factory PaymentSettings.fromJson(dynamic raw) {
+    final j = raw is Map ? raw : const {};
+    const d = PaymentSettings();
+    String txt(String k, String def) => _str(j[k], '').trim().isEmpty ? def : j[k] as String;
+    final nets = <PayNetwork>[
+      for (final n in (j['networks'] is List ? j['networks'] as List : const []))
+        if (n is Map && n['enabled'] != false && n['id'] != null)
+          PayNetwork(n['id'].toString(), (n['name'] ?? n['id']).toString(), [for (final p in (n['prefixes'] as List? ?? const [])) p.toString()]),
+    ];
+    return PaymentSettings(
+      enabled: _bool(j['enabled'], true),
+      disabledMessage: txt('disabledMessage', d.disabledMessage),
+      networks: nets.isEmpty ? d.networks : nets,
+      pollSeconds: _int(j['pollSeconds'], d.pollSeconds).clamp(1, 30),
+      waitSeconds: _int(j['waitSeconds'], d.waitSeconds).clamp(30, 900),
+      waitMessage: txt('waitMessage', d.waitMessage),
+      successMessage: txt('successMessage', d.successMessage),
+      pendingMessage: txt('pendingMessage', d.pendingMessage),
+      secureNote: txt('secureNote', d.secureNote),
+      notice: _str(j['notice'], ''),
+    );
+  }
+
+  String? networkFor(String phone) {
+    final p = phone.replaceAll(RegExp(r'\D'), '');
+    final local = p.startsWith('255') ? '0${p.substring(3)}' : p;
+    if (local.length < 3) return null;
+    for (final n in networks) {
+      if (n.prefixes.contains(local.substring(0, 3))) return n.id;
+    }
+    return null;
+  }
+
+  String nameOf(String id) => networks.where((n) => n.id == id).map((n) => n.name).firstOrNull ?? id;
 }

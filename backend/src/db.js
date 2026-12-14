@@ -164,6 +164,8 @@ addColumn('channels', 'drm_keys', 'TEXT');                               // Clea
 addColumn('channels', 'referer', 'TEXT');
 addColumn('channels', 'origin', 'TEXT');
 addColumn('channels', 'user_agent', 'TEXT');
+addColumn('channels', 'extra_headers', 'TEXT');                          // more headers, one "Name: value" per line
+addColumn('channels', 'player_engine', "TEXT NOT NULL DEFAULT 'default'"); // default | exo | basic
 db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_fixtures_ext ON fixtures(ext_id)');
 // Move channels from the old multi-link list to the single stream URL (prefer an "Auto" link).
 for (const ch of db.prepare("SELECT id, streams FROM channels WHERE stream_url IS NULL OR TRIM(stream_url) = ''").all()) {

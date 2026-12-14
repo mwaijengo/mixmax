@@ -5,7 +5,6 @@
  * Mobile money is asynchronous: initiate() sends a USSD push to the customer's
  * phone, and the provider later calls our callback with the final result.
  */
-const config = require('../config');
 
 const providers = {
   mock: require('./mock'),
@@ -13,13 +12,20 @@ const providers = {
   sonicpesa: require('./sonicpesa'),
 };
 
-function getProvider() {
-  const p = providers[config.payments.provider];
-  if (!p) throw new Error(`Unknown PAYMENT_PROVIDER: ${config.payments.provider}`);
+const PROVIDERS = Object.keys(providers);
+
+/** The provider for new payments: admin setting first, then PAYMENT_PROVIDER. Pass a name to get a specific one. */
+function getProvider(name) {
+  const key = name || require('../services/appSettings').paymentProviderName();
+  const p = providers[key];
+  if (!p) throw new Error(`Unknown payment provider: ${key}`);
   return p;
 }
 
-const NETWORKS = ['mpesa', 'airtel', 'tigo', 'halopesa'];
+/** Network ids users can pay with right now (admin can switch them on/off). */
+function enabledNetworks() {
+  return require('../services/appSettings').get('payments').networks.filter((n) => n.enabled).map((n) => n.id);
+}
 
 /** Normalises Tanzanian numbers to 255XXXXXXXXX. Returns null if invalid. */
 function normalizePhone(input) {
@@ -30,4 +36,4 @@ function normalizePhone(input) {
   return p;
 }
 
-module.exports = { getProvider, NETWORKS, normalizePhone };
+module.exports = { getProvider, PROVIDERS, enabledNetworks, normalizePhone };

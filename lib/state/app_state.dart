@@ -139,13 +139,23 @@ class AppState extends ChangeNotifier {
     return res.map((e) => Channel.fromJson(e as Map<String, dynamic>)).toList();
   }
 
-  Future<StreamInfo> streamFor(int channelId) async {
+  /// The stream plus the player settings to use for it, fresh from the server on every play.
+  Future<(StreamInfo, PlayerSettings)> streamFor(int channelId) async {
     final res = await api.get('/channels/$channelId/stream') as Map<String, dynamic>;
-    if (res['stream'] is Map) return StreamInfo.fromJson(Map<String, dynamic>.from(res['stream'] as Map));
+    final player = res['player'] is Map ? PlayerSettings.fromJson(res['player']) : config.player;
+    if (res['stream'] is Map) return (StreamInfo.fromJson(Map<String, dynamic>.from(res['stream'] as Map)), player);
     // Older server: first link of the multi-link list.
     final old = (res['streams'] as List?) ?? const [];
     if (old.isEmpty) throw ApiException(503, 'no_stream', 'Kituo hiki hakipatikani kwa sasa');
-    return StreamInfo(url: (old.first as Map)['url'].toString());
+    return (StreamInfo(url: (old.first as Map)['url'].toString()), player);
+  }
+
+  /// Re-reads app settings (payments, player) without reloading everything.
+  Future<void> refreshConfig() async {
+    try {
+      await _loadConfig();
+      notifyListeners();
+    } catch (_) {/* keep the last settings */}
   }
 
   Future<Fixture?> liveMatch(int channelId) async {

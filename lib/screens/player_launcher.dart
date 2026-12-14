@@ -20,11 +20,12 @@ Future<void> openChannel(BuildContext context, Channel channel) async {
     return showPaywall(context, channel);
   }
   // DRM channels only play inside MixMax: outside players can't get the keys.
-  if (state.playerMode == PlayerMode.external && !channel.hasDrm) {
+  // The admin can switch outside players off for everyone (Player settings).
+  if (state.playerMode == PlayerMode.external && !channel.hasDrm && state.config.player.allowExternal) {
     try {
-      final stream = await state.streamFor(channel.id);
+      final (stream, settings) = await state.streamFor(channel.id);
       if (!context.mounted) return;
-      if (!stream.externalFriendly) {
+      if (!stream.externalFriendly || !settings.allowExternal) {
         // Needs Referer/Origin/DRM that outside players don't receive: use the MixMax player.
         await Navigator.of(context).push(MaterialPageRoute(builder: (_) => PlayerScreen(channel: channel)));
         return;

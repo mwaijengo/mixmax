@@ -10,6 +10,7 @@ import 'data_page.dart';
 import 'matches_page.dart';
 import 'notifications_page.dart';
 import 'payments_page.dart';
+import 'remote_settings_pages.dart';
 import 'settings_page.dart';
 import 'users_page.dart';
 
@@ -35,6 +36,8 @@ final _more = <_NavItem>[
   _NavItem('payments', 'Payments', Icons.payments_rounded, (_) => const PaymentsPage()),
   _NavItem('banners', 'Banners', Icons.view_carousel_rounded, (_) => const BannersPage()),
   _NavItem('plans', 'Plans', Icons.workspace_premium_rounded, (_) => const PlansPage()),
+  _NavItem('player', 'Player settings', Icons.smart_display_rounded, (_) => const PlayerSettingsPage()),
+  _NavItem('paysettings', 'Payment settings', Icons.account_balance_wallet_rounded, (_) => const PaymentSettingsPage()),
   _NavItem('settings', 'App settings', Icons.tune_rounded, (_) => const SettingsPage()),
   _NavItem('data', 'Data & account', Icons.storage_rounded, (_) => const DataPage()),
 ];

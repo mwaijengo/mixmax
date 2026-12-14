@@ -41,12 +41,14 @@ class _ChannelEditorState extends State<ChannelEditor> {
   late final _referer = _ctl('referer');
   late final _origin = _ctl('origin');
   late final _ua = _ctl('user_agent');
+  late final _extra = _ctl('extra_headers');
   late final _sort = _ctl('sort');
 
   // Choices
   late String _thumbStyle = _str('thumb_style', 'text');
   late String _format = _str('stream_format', 'auto');
   late String _drm = _str('drm_type', 'none');
+  late String _engine = _str('player_engine', 'default');
   late String? _category = widget.row?['category_id']?.toString();
   late bool _free = _on('is_free', false);
   late bool _featured = _on('is_featured', false);
@@ -84,7 +86,7 @@ class _ChannelEditorState extends State<ChannelEditor> {
 
   @override
   void dispose() {
-    for (final c in [_name, _slug, _thumb, _url, _license, _keys, _referer, _origin, _ua, _sort]) {
+    for (final c in [_name, _slug, _thumb, _url, _license, _keys, _referer, _origin, _ua, _extra, _sort]) {
       c.dispose();
     }
     super.dispose();
@@ -106,11 +108,13 @@ class _ChannelEditorState extends State<ChannelEditor> {
       'stream_url': _t(_url),
       'stream_format': _format,
       'drm_type': _drm,
-      'drm_license_url': _drm == 'none' ? null : _t(_license),
+      'drm_license_url': _drm == 'widevine' ? _t(_license) : null,
       'drm_keys': _drm == 'clearkey' && keys.isNotEmpty ? keys : null,
       'referer': _t(_referer),
       'origin': _t(_origin),
       'user_agent': _t(_ua),
+      'extra_headers': _t(_extra),
+      'player_engine': _engine,
       'is_free': _free,
       'is_featured': _featured,
       'is_live': _live,
@@ -227,6 +231,7 @@ class _ChannelEditorState extends State<ChannelEditor> {
         'referer': _t(_referer),
         'origin': _t(_origin),
         'user_agent': _t(_ua),
+        'extra_headers': _t(_extra),
       });
       if (!mounted) return;
       setState(() => _check = Map<String, dynamic>.from(r as Map));
@@ -264,12 +269,20 @@ class _ChannelEditorState extends State<ChannelEditor> {
         bottomNavigationBar: SafeArea(
           child: Padding(
             padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
-            child: Constrained(
-              maxWidth: 720,
-              child: FilledButton.icon(
-                onPressed: _busy ? null : _save,
-                icon: const Icon(Icons.check_rounded),
-                label: Text(_create ? 'Create channel' : 'Save changes'),
+            // Align with heightFactor 1 keeps the bar as tall as the button; a plain Align
+            // would stretch to the whole screen and hide the form.
+            child: Align(
+              heightFactor: 1,
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 720),
+                child: SizedBox(
+                  width: double.infinity,
+                  child: FilledButton.icon(
+                    onPressed: _busy ? null : _save,
+                    icon: const Icon(Icons.check_rounded),
+                    label: Text(_create ? 'Create channel' : 'Save changes'),
+                  ),
+                ),
               ),
             ),
           ),
@@ -330,6 +343,7 @@ class _ChannelEditorState extends State<ChannelEditor> {
                   _streamSection(),
                   _drmSection(),
                   _headersSection(),
+                  _playerSection(),
                   _section(Icons.visibility_outlined, 'Visibility', [
                     _toggle('Free for everyone', 'Plays without a subscription and shows a BURE tag.', _free, (v) => _free = v),
                     _toggle('Featured on Home', 'Shown in the “Chaneli za Bure” row.', _featured, (v) => _featured = v),
@@ -604,18 +618,11 @@ class _ChannelEditorState extends State<ChannelEditor> {
             ),
             validator: (v) {
               final pairs = (v ?? '').split(RegExp(r'[\s,]+')).where((e) => e.isNotEmpty).toList();
-              if (pairs.isEmpty && _t(_license) == null) return 'Add at least one key, or a ClearKey license link';
+              if (pairs.isEmpty) return 'Add at least one KID:KEY pair';
               final bad = pairs.where((p) => !_keyPair.hasMatch(p)).toList();
               if (bad.isNotEmpty) return '“${bad.first}” is not KID:KEY (32 hex : 32 hex)';
               return null;
             },
-          ),
-          _gap,
-          TextFormField(
-            controller: _license,
-            keyboardType: TextInputType.url,
-            decoration: const InputDecoration(labelText: 'ClearKey license link (optional)', hintText: 'https://…/clearkey', helperText: 'Only if the keys come from a server instead of the box above.'),
-            validator: _optionalUrl,
           ),
         ],
         if (_drm == 'widevine') ...[
@@ -623,12 +630,17 @@ class _ChannelEditorState extends State<ChannelEditor> {
           TextFormField(
             controller: _license,
             keyboardType: TextInputType.url,
-            decoration: const InputDecoration(labelText: 'Widevine license link *', hintText: 'https://…/widevine/license'),
-            validator: (v) => (v ?? '').trim().isEmpty ? 'Widevine needs a license link' : _optionalUrl(v),
+            decoration: const InputDecoration(
+              labelText: 'Widevine license link (optional)',
+              hintText: 'https://…/widevine/license',
+              helperText: 'Leave empty if the stream works with the headers below alone.',
+              helperMaxLines: 2,
+            ),
+            validator: _optionalUrl,
           ),
           const Padding(
             padding: EdgeInsets.only(top: 8),
-            child: Text('The Referer, Origin and User-Agent below are also sent to the license server.', style: TextStyle(color: C.dim, fontSize: 12)),
+            child: Text('The Referer, Origin and User-Agent below are sent with the stream, and to the license server when there is one.', style: TextStyle(color: C.dim, fontSize: 12)),
           ),
         ],
       ],
@@ -684,6 +696,49 @@ class _ChannelEditorState extends State<ChannelEditor> {
             alignment: Alignment.centerLeft,
             child: TextButton.icon(onPressed: () => setState(() => _showUa = true), icon: const Icon(Icons.add_rounded, size: 18), label: const Text('Custom User-Agent')),
           ),
+        _gap,
+        TextFormField(
+          controller: _extra,
+          minLines: 1,
+          maxLines: 5,
+          style: const TextStyle(fontFamily: 'monospace', fontSize: 13),
+          decoration: const InputDecoration(
+            labelText: 'More headers (optional)',
+            hintText: 'Cookie: session=abc\nAuthorization: Bearer …',
+            helperText: 'One  Name: value  per line, for servers that need cookies or tokens.',
+            helperMaxLines: 2,
+            alignLabelWithHint: true,
+          ),
+          validator: (v) {
+            for (final l in (v ?? '').split('\n').map((e) => e.trim()).where((e) => e.isNotEmpty)) {
+              if (!RegExp(r'^[A-Za-z0-9-]+\s*:\s*\S').hasMatch(l)) return '“$l” must look like  Name: value';
+            }
+            return null;
+          },
+        ),
+      ],
+    );
+  }
+
+  Widget _playerSection() {
+    return _section(
+      Icons.smart_display_rounded,
+      'Player',
+      subtitle: 'Which built-in player plays this channel. Change it here if one engine has trouble with this link.',
+      [
+        _segments<String>(
+          value: _engine,
+          options: const [('default', 'Default', Icons.settings_suggest_rounded), ('exo', 'ExoPlayer', Icons.hd_rounded), ('basic', 'Basic', Icons.play_circle_outline_rounded)],
+          onChanged: (v) => setState(() => _engine = v),
+        ),
+        Text(
+          switch (_engine) {
+            'exo' => 'Always ExoPlayer: HD/SD switching and DRM.',
+            'basic' => _drm != 'none' ? 'Basic can\'t play DRM: this channel will still use ExoPlayer.' : 'Always the basic player: no quality list, but plays some links ExoPlayer refuses.',
+            _ => 'Uses the engine chosen in Player settings.',
+          },
+          style: const TextStyle(color: C.dim, fontSize: 12.5),
+        ),
       ],
     );
   }

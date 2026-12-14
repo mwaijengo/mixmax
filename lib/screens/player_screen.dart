@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import 'package:better_player_plus/better_player_plus.dart';
+import 'package:video_player/video_player.dart' as vp;
 import 'package:wakelock_plus/wakelock_plus.dart';
 
 import '../core/api.dart';
@@ -22,12 +23,23 @@ class PlayerScreen extends StatefulWidget {
 }
 
 class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver {
+  /// ExoPlayer engine (quality switching, DRM).
   BetterPlayerController? _c;
+  /// Basic engine (Flutter's own player), used when the admin picks it or ExoPlayer fails.
+  vp.VideoPlayerController? _v;
+  /// 'exo' or 'basic': the engine playing right now.
+  String _engine = 'exo';
+  bool _triedOtherEngine = false;
+
   StreamInfo? _stream;
+  PlayerSettings _settings = const PlayerSettings();
   /// Variant the user picked in the player; null = automatic (or the default from Settings).
   BetterPlayerAsmsTrack? _track;
   bool _buffering = false;
   Timer? _qualityTimer;
+  Timer? _startTimer;
+  /// Bumped on every open, so callbacks from an old player are ignored.
+  int _session = 0;
 
   bool _loading = true;
   String? _error;
@@ -52,11 +64,12 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     WakelockPlus.enable();
+    _settings = context.read<AppState>().config.player;
     _load();
     _loadMatch();
     _matchTimer = Timer.periodic(const Duration(seconds: 30), (_) => _loadMatch());
     _ticker = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (mounted && _match != null) setState(() {});
+      if (mounted && (_match != null || _v != null)) setState(() {});
     });
   }
 
@@ -67,8 +80,8 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     _matchTimer?.cancel();
     _ticker?.cancel();
     _qualityTimer?.cancel();
-    _c?.removeEventsListener(_onPlayerEvent);
-    _c?.dispose(forceDispose: true);
+    _startTimer?.cancel();
+    _closePlayers();
     WakelockPlus.disable();
     SystemChrome.setPreferredOrientations([DeviceOrientation.portraitUp]);
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
@@ -77,8 +90,8 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState s) {
-    if (s == AppLifecycleState.paused) _c?.pause();
-    if (s == AppLifecycleState.resumed && _c != null && !_loading && _error == null) _c!.play();
+    if (s == AppLifecycleState.paused) _pause();
+    if (s == AppLifecycleState.resumed && !_loading && _error == null) _play();
   }
 
   // ---------- Data ----------
@@ -90,8 +103,14 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       _needsSubscription = false;
     });
     try {
-      _stream = await _state.streamFor(widget.channel.id);
+      final (stream, settings) = await _state.streamFor(widget.channel.id);
+      _stream = stream;
+      _settings = settings;
       _track = null;
+      _retries = 0;
+      _triedOtherEngine = false;
+      // DRM only works in ExoPlayer, whatever the admin picked.
+      _engine = stream.drm != null ? 'exo' : settings.engine;
       await _open();
     } on ApiException catch (e) {
       if (!mounted) return;
@@ -103,44 +122,87 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     }
   }
 
+  Map<String, String> _headers(StreamInfo s) => {'User-Agent': _settings.userAgent, ...s.headers};
+
   BetterPlayerDataSource _source(StreamInfo s) {
-    final headers = {'User-Agent': 'MixMax/1.0 (Android)', ...s.headers};
+    final headers = _headers(s);
     BetterPlayerDrmConfiguration? drm;
     final d = s.drm;
-    if (d != null && d.type == 'widevine') {
+    // Without a license link, Widevine channels play with just the headers (no DRM session).
+    // ClearKey works only with keys: the player treats any license link as Widevine.
+    if (d != null && d.type == 'widevine' && (d.licenseUrl ?? '').isNotEmpty) {
       drm = BetterPlayerDrmConfiguration(drmType: BetterPlayerDrmType.widevine, licenseUrl: d.licenseUrl, headers: headers);
-    } else if (d != null && d.type == 'clearkey') {
+    } else if (d != null && d.type == 'clearkey' && d.keys.isNotEmpty) {
       drm = BetterPlayerDrmConfiguration(
         drmType: BetterPlayerDrmType.clearKey,
-        licenseUrl: d.keys.isEmpty ? d.licenseUrl : null,
-        clearKey: d.keys.isEmpty ? null : BetterPlayerClearKeyUtils.generateKey({for (final k in d.keys) k.kid: k.key}),
+        clearKey: BetterPlayerClearKeyUtils.generateKey({for (final k in d.keys) k.kid: k.key}),
       );
     }
+    final st = _settings;
     return BetterPlayerDataSource.network(
       s.url,
-      liveStream: true,
+      liveStream: st.liveStream,
       headers: headers,
       videoFormat: s.isDash ? BetterPlayerVideoFormat.dash : (s.isHls ? BetterPlayerVideoFormat.hls : null),
       drmConfiguration: drm,
       useAsmsTracks: true,
       useAsmsAudioTracks: true,
       useAsmsSubtitles: false,
+      bufferingConfiguration: BetterPlayerBufferingConfiguration(
+        minBufferMs: st.minBufferMs,
+        maxBufferMs: st.maxBufferMs < st.minBufferMs ? st.minBufferMs : st.maxBufferMs,
+        bufferForPlaybackMs: st.bufferForPlaybackMs,
+        bufferForPlaybackAfterRebufferMs: st.bufferForPlaybackAfterRebufferMs,
+      ),
     );
+  }
+
+  void _closePlayers() {
+    final c = _c;
+    final v = _v;
+    _c = null;
+    _v = null;
+    c?.removeEventsListener(_onPlayerEvent);
+    c?.dispose(forceDispose: true);
+    v?.removeListener(_onBasicEvent);
+    v?.dispose();
   }
 
   Future<void> _open() async {
     final src = _stream;
     if (src == null) return;
-    final old = _c;
-    old?.removeEventsListener(_onPlayerEvent);
+    final session = ++_session;
     _qualityTimer?.cancel();
+    _startTimer?.cancel();
     setState(() {
-      _c = null;
+      _closePlayers();
       _loading = true;
       _buffering = false;
       _error = null;
     });
-    old?.dispose(forceDispose: true);
+    // No picture within the admin's start timeout counts as a failure (covers links that hang).
+    _startTimer = Timer(Duration(seconds: _settings.startTimeoutSeconds), () {
+      if (mounted && session == _session && _loading) _handleStreamError();
+    });
+
+    if (_engine == 'basic') {
+      final v = vp.VideoPlayerController.networkUrl(
+        Uri.parse(src.url),
+        formatHint: src.isDash ? vp.VideoFormat.dash : (src.isHls ? vp.VideoFormat.hls : null),
+        httpHeaders: _headers(src),
+      );
+      setState(() => _v = v);
+      try {
+        await v.initialize();
+        if (!mounted || session != _session) return;
+        v.addListener(_onBasicEvent);
+        await v.play();
+        _started();
+      } catch (_) {
+        if (mounted && session == _session) _handleStreamError();
+      }
+      return;
+    }
 
     final c = BetterPlayerController(const BetterPlayerConfiguration(
       autoPlay: true,
@@ -155,20 +217,25 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     try {
       await c.setupDataSource(_source(src));
     } catch (_) {
-      if (mounted && identical(_c, c)) _handleStreamError();
+      if (mounted && session == _session) _handleStreamError();
     }
+  }
+
+  void _started() {
+    _startTimer?.cancel();
+    setState(() {
+      _loading = false;
+      _retries = 0;
+    });
+    _scheduleHide();
   }
 
   void _onPlayerEvent(BetterPlayerEvent e) {
     if (!mounted) return;
     switch (e.betterPlayerEventType) {
       case BetterPlayerEventType.initialized:
-        setState(() {
-          _loading = false;
-          _retries = 0;
-        });
+        _started();
         _applyQuality();
-        _scheduleHide();
       case BetterPlayerEventType.bufferingStart:
         setState(() => _buffering = true);
       case BetterPlayerEventType.bufferingEnd:
@@ -185,7 +252,18 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     }
   }
 
-  /// HD/SD variants inside the stream, best first, one per height.
+  void _onBasicEvent() {
+    final v = _v;
+    if (v == null || !mounted) return;
+    if (v.value.hasError) {
+      v.removeListener(_onBasicEvent);
+      _handleStreamError();
+      return;
+    }
+    if (v.value.isBuffering != _buffering) setState(() => _buffering = v.value.isBuffering);
+  }
+
+  /// HD/SD variants inside the stream, best first, one per height. Empty on the basic engine.
   List<BetterPlayerAsmsTrack> get _tracks {
     final byHeight = <int, BetterPlayerAsmsTrack>{};
     for (final t in _c?.betterPlayerAsmsTracks ?? const <BetterPlayerAsmsTrack>[]) {
@@ -222,7 +300,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
         QualityPref.auto => null,
         QualityPref.high => t.first,
         QualityPref.low => t.last,
-        QualityPref.medium => t.firstWhere((x) => (x.height ?? 0) <= 540, orElse: () => t.last),
+        QualityPref.medium => t.firstWhere((x) => (x.height ?? 0) <= _settings.mediumMaxHeight, orElse: () => t.last),
       };
 
   BetterPlayerAsmsTrack _closest(List<BetterPlayerAsmsTrack> t, int h) =>
@@ -233,25 +311,37 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   String get _qualityLabel {
     if (_track != null) return _trackLabel(_track!);
     final pref = _state.quality;
-    if (pref == QualityPref.auto) return 'Auto';
+    if (pref == QualityPref.auto || _engine == 'basic') return 'Auto';
     final p = _tracks.isEmpty ? null : _forPref(_tracks, pref);
     return p == null ? pref.label : _trackLabel(p);
   }
 
-  /// Auto-reconnects with backoff (2s, 4s, 6s), then shows an error.
+  /// Reconnects with growing delays (admin: retries / retryDelaySeconds), then tries the
+  /// other engine once (admin: fallbackEngine; never for DRM), then shows the admin's message.
   void _handleStreamError() {
     if (!mounted) return;
-    if (_retries < 3) {
+    _startTimer?.cancel();
+    final st = _settings;
+    if (_retries < st.retries) {
       _retries++;
-      Future.delayed(Duration(seconds: _retries * 2), () {
-        if (mounted) _open();
+      final session = _session;
+      Future.delayed(Duration(seconds: _retries * st.retryDelaySeconds), () {
+        if (mounted && session == _session) _open();
       });
       setState(() => _loading = true);
       return;
     }
+    if (st.fallbackEngine && !_triedOtherEngine && _stream?.drm == null) {
+      _triedOtherEngine = true;
+      _retries = 0;
+      _engine = _engine == 'exo' ? 'basic' : 'exo';
+      _open();
+      return;
+    }
     setState(() {
+      _closePlayers();
       _loading = false;
-      _error = 'Kituo hakipatikani kwa sasa. Jaribu tena baadaye.';
+      _error = st.errorMessage;
     });
   }
 
@@ -281,25 +371,28 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     if (_controlsVisible) _scheduleHide();
   }
 
-  bool get _playing => _c?.isPlaying() ?? false;
+  // Engine-neutral controls.
+  bool get _playing => _v != null ? _v!.value.isPlaying : (_c?.isPlaying() ?? false);
+  Duration get _position => _v?.value.position ?? _c?.videoPlayerController?.value.position ?? Duration.zero;
+  Duration get _duration => _v?.value.duration ?? _c?.videoPlayerController?.value.duration ?? Duration.zero;
+  void _play() => _v != null ? _v!.play() : _c?.play();
+  void _pause() => _v != null ? _v!.pause() : _c?.pause();
+  Future<void> _seekTo(Duration d) async => _v != null ? await _v!.seekTo(d) : await _c?.seekTo(d);
 
   void _togglePlay() {
-    final c = _c;
-    if (c == null) return;
-    _playing ? c.pause() : c.play();
+    if (_c == null && _v == null) return;
+    _playing ? _pause() : _play();
     setState(() {});
     _scheduleHide();
   }
 
   Future<void> _seekBy(int seconds) async {
-    final c = _c;
-    final v = c?.videoPlayerController?.value;
-    if (c == null || v == null) return;
-    var target = v.position + Duration(seconds: seconds);
+    if (_c == null && _v == null) return;
+    var target = _position + Duration(seconds: seconds);
     if (target < Duration.zero) target = Duration.zero;
-    final d = v.duration ?? Duration.zero;
+    final d = _duration;
     if (d > Duration.zero && target > d) target = d;
-    await c.seekTo(target);
+    await _seekTo(target);
     _scheduleHide();
   }
 
@@ -328,7 +421,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
 
   void _chooseQuality() {
     final tracks = _tracks;
-    if (_c == null) return;
+    if (_c == null && _v == null) return;
     if (tracks.isEmpty) {
       showSnack(context, 'Kituo hiki kina ubora mmoja tu');
       return;
@@ -393,10 +486,9 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       if (clock.isNegative) clock = Duration.zero;
       return (pos: clock, total: const Duration(minutes: 90), seekable: false, live: true);
     }
-    final v = _c?.videoPlayerController?.value;
-    final d = v?.duration ?? Duration.zero;
-    if (v != null && d > Duration.zero && d < const Duration(hours: 12)) {
-      return (pos: v.position, total: d, seekable: true, live: false);
+    final d = _duration;
+    if ((_c != null || _v != null) && d > Duration.zero && d < const Duration(hours: 12)) {
+      return (pos: _position, total: d, seekable: true, live: false);
     }
     return (pos: Duration.zero, total: Duration.zero, seekable: false, live: true);
   }
@@ -560,6 +652,19 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       color: Colors.black,
       child: Stack(fit: StackFit.expand, children: [
         if (c != null) Center(child: BetterPlayer(controller: c)),
+        if (_v != null && _v!.value.isInitialized)
+          Center(child: AspectRatio(aspectRatio: _v!.value.aspectRatio, child: vp.VideoPlayer(_v!))),
+        if (_settings.notice.trim().isNotEmpty && _error == null)
+          Positioned(
+            left: 8,
+            right: 8,
+            bottom: 8,
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              decoration: BoxDecoration(color: Colors.black.withAlpha(170), borderRadius: BorderRadius.circular(8)),
+              child: Text(_settings.notice.trim(), textAlign: TextAlign.center, style: const TextStyle(fontSize: 12.5)),
+            ),
+          ),
         if (_match != null && _match!.isLive) Positioned(left: 10, top: 10, child: _scoreBug(_match!)),
         if (_error != null) _errorOverlay(),
         if (_error == null && (_loading || _buffering))
@@ -613,7 +718,6 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
 
   Widget _progressBar() {
     final p = _progress();
-    final c = _c;
     final playing = _playing;
     final totalMs = p.total.inMilliseconds;
     final value = totalMs > 0 ? (p.pos.inMilliseconds / totalMs).clamp(0.0, 1.0) : 1.0;
@@ -636,7 +740,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
             child: Slider(
               value: value.toDouble(),
               onChanged: p.seekable
-                  ? (v) => c?.seekTo(Duration(milliseconds: (v * totalMs).round()))
+                  ? (v) => _seekTo(Duration(milliseconds: (v * totalMs).round()))
                   : (_) {},
             ),
           ),

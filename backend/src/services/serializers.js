@@ -22,6 +22,10 @@ function stream(row) {
     return { kid, key };
   });
   const headers = {};
+  for (const line of String(row.extra_headers || '').split('\n')) {
+    const i = line.indexOf(':');
+    if (i > 0) headers[line.slice(0, i).trim()] = line.slice(i + 1).trim();
+  }
   if (row.referer) headers.Referer = row.referer;
   if (row.origin) headers.Origin = row.origin;
   if (row.user_agent) headers['User-Agent'] = row.user_agent;
@@ -31,6 +35,12 @@ function stream(row) {
     drm: drmType === 'none' ? null : { type: drmType, licenseUrl: row.drm_license_url || null, keys },
     headers,
   };
+}
+
+/** Global player settings with this channel's engine choice applied. */
+function playerFor(row, settings) {
+  const engine = ['exo', 'basic'].includes(row.player_engine) ? row.player_engine : settings.engine;
+  return { ...settings, engine };
 }
 
 function channel(row, { withStreams = false } = {}) {
@@ -105,4 +115,4 @@ function payment(row) {
   };
 }
 
-module.exports = { channel, stream, banner, fixture, plan, payment, parseStreams };
+module.exports = { channel, stream, playerFor, banner, fixture, plan, payment, parseStreams };
