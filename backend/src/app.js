@@ -18,6 +18,7 @@ app.use(express.urlencoded({ extended: false }));
 if (config.env !== 'test') app.use(morgan(config.isProd ? 'combined' : 'dev'));
 app.use('/api', rateLimit({ windowMs: 60_000, limit: 300, standardHeaders: true, legacyHeaders: false }));
 
+app.get('/', (_req, res) => res.json({ ok: true, service: 'mixmax-api' }));
 app.get('/health', (_req, res) => res.json({ ok: true, time: new Date().toISOString() }));
 app.use('/api/admin', require('./routes/admin'));
 app.use('/api/payments', require('./routes/payments'));

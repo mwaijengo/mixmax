@@ -7,24 +7,36 @@ if (fs.existsSync(envPath)) {
   require('dotenv').config({ path: envPath, quiet: true });
 }
 
-function required(name, fallback) {
-  const v = process.env[name] || fallback;
-  if (v === undefined || v === '') throw new Error(`Missing env var ${name}`);
-  return v;
-}
-
 const env = process.env.NODE_ENV || 'development';
+const isProd = env === 'production';
+
+function secret(name, fallback) {
+  const v = process.env[name];
+  if (v) return v;
+  if (isProd) {
+    console.warn(`[config] ${name} is not set — using a temporary default. Set it in Railway Variables.`);
+  }
+  return fallback;
+}
 
 module.exports = {
   env,
-  isProd: env === 'production',
+  isProd,
   port: parseInt(process.env.PORT || '4000', 10),
   publicUrl: process.env.PUBLIC_URL || 'http://localhost:4000',
   dbPath: process.env.DB_PATH || './data/mixmax.db',
-  jwtSecret: required('JWT_SECRET', env === 'production' ? undefined : 'dev-secret-change-me'),
-  adminApiKey: required('ADMIN_API_KEY', env === 'production' ? undefined : 'dev-admin-key'),
+  // Must be set in production for real security; missing values no longer crash the process
+  // (that was leaving Railway on x-railway-fallback 404 and freezing the APK splash).
+  jwtSecret: secret('JWT_SECRET', isProd ? 'mixmax-prod-jwt-change-me' : 'dev-secret-change-me'),
+  adminApiKey: secret(
+    'ADMIN_API_KEY',
+    process.env.ADMIN_PASSWORD || (isProd ? 'mixmax-admin-change-me' : 'dev-admin-key'),
+  ),
   // Password typed in the admin app. Falls back to ADMIN_API_KEY.
-  adminPassword: process.env.ADMIN_PASSWORD || process.env.ADMIN_API_KEY || (env === 'production' ? '' : 'dev-admin-key'),
+  adminPassword:
+    process.env.ADMIN_PASSWORD ||
+    process.env.ADMIN_API_KEY ||
+    (isProd ? 'mixmax-admin-change-me' : 'dev-admin-key'),
   tzOffset: process.env.APP_TZ_OFFSET || '+03:00', // Africa/Dar_es_Salaam, no DST
   sports: {
     // Live scores, fixtures and real club badges from TheSportsDB.

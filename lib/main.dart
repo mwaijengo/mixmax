@@ -45,7 +45,8 @@ class _Root extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final s = context.watch<AppState>();
-    final ready = s.channels.isNotEmpty || (!s.loading && s.error == null);
+    // Leave the splash once the first load finishes (success or empty home), or when we have channels.
+    final ready = !s.loading && (s.channels.isNotEmpty || s.error == null);
     if (ready) return const Shell();
     return Scaffold(
       body: Center(

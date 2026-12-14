@@ -1,12 +1,13 @@
 /// Build-time configuration.
 ///
-/// Release build:
-///   flutter build apk --release --dart-define=API_URL=https://api.yourdomain.co.tz/api
+/// Override when needed:
+///   flutter build apk --release --dart-define=API_URL=https://your-host/api
+///   flutter run --dart-define=API_URL=http://10.0.2.2:4000/api
 class AppConfig {
   static const String apiUrl = String.fromEnvironment(
     'API_URL',
-    // 10.0.2.2 is the host machine from the Android emulator.
-    defaultValue: 'http://10.0.2.2:4000/api',
+    // Production Railway API (release APKs / real phones).
+    defaultValue: 'https://mixmax-production-35349966.up.railway.app/api',
   );
 
   static const Duration requestTimeout = Duration(seconds: 20);
