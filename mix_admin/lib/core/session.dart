@@ -14,9 +14,11 @@ class Session extends ChangeNotifier {
   int epoch = 0;
 
   static const _envUrl = String.fromEnvironment('API_URL');
+  static const _prodUrl = 'https://mixmax-production-35349966.up.railway.app/api';
 
   static String defaultUrl() {
     if (_envUrl.isNotEmpty) return _envUrl;
+    if (kReleaseMode) return _prodUrl;
     if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) return 'http://10.0.2.2:4000/api'; // emulator -> your PC
     return 'http://localhost:4000/api';
   }
