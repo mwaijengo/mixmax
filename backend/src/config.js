@@ -1,4 +1,11 @@
-require('dotenv').config();
+const fs = require('fs');
+const path = require('path');
+
+// Local .env only. On Railway, variables come from the dashboard — there is no .env file.
+const envPath = path.join(process.cwd(), '.env');
+if (fs.existsSync(envPath)) {
+  require('dotenv').config({ path: envPath, quiet: true });
+}
 
 function required(name, fallback) {
   const v = process.env[name] || fallback;
