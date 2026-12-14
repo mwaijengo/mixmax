@@ -17,6 +17,9 @@ class RowCtx {
   final Future<void> Function() reload;
 }
 
+/// A custom add/edit screen. [row] is null when creating. Returns the data to save, or a deletion.
+typedef EditorFn = Future<FormResult?> Function(BuildContext context, AdminApi api, Row_? row, Future<void> Function()? onDelete);
+
 class FilterSpec {
   const FilterSpec(this.label, this.test);
   final String label;
@@ -44,6 +47,7 @@ class ResourcePage extends StatefulWidget {
     this.emptyTitle = 'Nothing here yet',
     this.deleteMessage = 'This cannot be undone.',
     this.canAdd = true,
+    this.editor,
   });
 
   final String? title; // null = no app bar (used inside tabs)
@@ -63,6 +67,7 @@ class ResourcePage extends StatefulWidget {
   final String emptyTitle;
   final String deleteMessage;
   final bool canAdd;
+  final EditorFn? editor;
 
   @override
   State<ResourcePage> createState() => _ResourcePageState();
@@ -106,9 +111,14 @@ class _ResourcePageState extends State<ResourcePage> {
 
   Future<void> _add() async {
     try {
-      final fields = await widget.fields(_api);
-      if (!mounted) return;
-      final r = await showForm(context, title: 'Add ${widget.itemName}', fields: fields, values: widget.createDefaults, isCreate: true, submitLabel: 'Create');
+      FormResult? r;
+      if (widget.editor != null) {
+        r = await widget.editor!(context, _api, null, null);
+      } else {
+        final fields = await widget.fields(_api);
+        if (!mounted) return;
+        r = await showForm(context, title: 'Add ${widget.itemName}', fields: fields, values: widget.createDefaults, isCreate: true, submitLabel: 'Create');
+      }
       if (r?.data == null || !mounted) return;
       final data = widget.beforeSave?.call(Map.of(r!.data!), true) ?? r!.data!;
       await _api.post(widget.crudPath, data);
@@ -121,17 +131,23 @@ class _ResourcePageState extends State<ResourcePage> {
 
   Future<void> _edit(Row_ row) async {
     try {
-      final fields = await widget.fields(_api);
-      if (!mounted) return;
       final id = row[widget.idKey];
-      final r = await showForm(
-        context,
-        title: 'Edit ${widget.itemName}',
-        fields: fields,
-        values: widget.toForm?.call(row) ?? row,
-        deleteMessage: widget.deleteMessage,
-        onDelete: () => _api.delete('${widget.crudPath}/$id'),
-      );
+      Future<void> onDelete() => _api.delete('${widget.crudPath}/$id');
+      FormResult? r;
+      if (widget.editor != null) {
+        r = await widget.editor!(context, _api, row, onDelete);
+      } else {
+        final fields = await widget.fields(_api);
+        if (!mounted) return;
+        r = await showForm(
+          context,
+          title: 'Edit ${widget.itemName}',
+          fields: fields,
+          values: widget.toForm?.call(row) ?? row,
+          deleteMessage: widget.deleteMessage,
+          onDelete: onDelete,
+        );
+      }
       if (r == null || !mounted) return;
       if (r.deleted) {
         toast(context, '$_cap deleted');

@@ -19,35 +19,38 @@ class SettingsScreen extends StatelessWidget {
     final s = context.watch<AppState>();
     return SafeArea(
       bottom: false,
-      child: ListView(padding: const EdgeInsets.fromLTRB(16, 0, 16, 24), children: [
+      child: ListView(padding: const EdgeInsets.fromLTRB(14, 0, 14, 20), children: [
         _header(),
         _subscriptionCard(context, s),
-        const SizedBox(height: 14),
+        const SizedBox(height: 12),
         _Tile(
-          leading: _circleIcon(Icons.play_circle_fill_rounded),
+          leading: _circleIcon(Icons.play_arrow_rounded),
           title: 'Set Player',
           subtitle: s.playerMode == PlayerMode.internal ? 'MixMax Player (ndani ya app)' : 'Player ya nje (VLC, MX...)',
-          trailing: Container(
-            decoration: const BoxDecoration(color: MX.orange, shape: BoxShape.circle),
-            padding: const EdgeInsets.all(6),
-            child: const Icon(Icons.chevron_right, size: 26),
-          ),
+          trailing: const Icon(Icons.chevron_right, size: 18, color: MX.textDim),
           onTap: () => _choosePlayer(context, s),
         ),
         _Tile(
-          leading: const Icon(Icons.chat_rounded, color: Color(0xFF25D366), size: 52),
+          leading: _circleIcon(Icons.high_quality_rounded),
+          title: 'Ubora wa Picha',
+          subtitle: '${s.quality.label} · unaweza kubadilisha ukiwa unatazama',
+          trailing: const Icon(Icons.chevron_right, size: 18, color: MX.textDim),
+          onTap: () => _chooseQuality(context, s),
+        ),
+        _Tile(
+          leading: _tintedIcon(Icons.chat_rounded, const Color(0xFF25D366)),
           title: 'Msaada wa WhatsApp',
           subtitle: 'Tuwasiliane kwa msaada wowote',
           onTap: () => _open(context, Uri.parse('https://wa.me/${s.config.whatsapp.replaceAll(RegExp(r'\D'), '')}?text=${Uri.encodeComponent('Habari MixMax, naomba msaada.')}')),
         ),
         _Tile(
-          leading: const Icon(Icons.price_change_outlined, color: MX.orange, size: 48),
+          leading: _tintedIcon(Icons.price_change_outlined, MX.orange),
           title: 'Badilisha Namba ya Malipo',
           subtitle: s.user?.phone == null ? 'Weka namba mpya ya malipo' : 'Sasa: ${s.user!.localPhone}',
           onTap: () => _changePhone(context, s),
         ),
         _Tile(
-          leading: const Icon(Icons.sync_rounded, color: MX.orange, size: 48),
+          leading: _tintedIcon(Icons.sync_rounded, MX.orange),
           title: 'Refresh App',
           subtitle: 'Sasisha upya programu',
           onTap: () async {
@@ -56,36 +59,43 @@ class SettingsScreen extends StatelessWidget {
           },
         ),
         _Tile(
-          leading: const Icon(Icons.download_rounded, color: Colors.white, size: 48),
+          leading: _tintedIcon(Icons.download_rounded, Colors.white),
           title: 'Update App',
           subtitle: 'Pata toleo jipya la app',
           onTap: () => checkForUpdate(context, manual: true),
         ),
         _Tile(
-          leading: const Icon(Icons.info_outline_rounded, color: MX.orange, size: 48),
+          leading: _tintedIcon(Icons.info_outline_rounded, MX.orange),
           title: 'Kuhusu MixMax',
           subtitle: 'Toleo, taarifa na sheria',
           onTap: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const AboutScreen())),
         ),
-        const SizedBox(height: 6),
+        const SizedBox(height: 4),
         Material(
           color: MX.danger,
-          borderRadius: BorderRadius.circular(20),
+          borderRadius: BorderRadius.circular(14),
           child: InkWell(
-            borderRadius: BorderRadius.circular(20),
+            borderRadius: BorderRadius.circular(14),
             onTap: () => _confirmExit(context),
             child: const Padding(
-              padding: EdgeInsets.symmetric(horizontal: 18, vertical: 14),
+              padding: EdgeInsets.symmetric(horizontal: 14, vertical: 11),
               child: Row(children: [
-                Icon(Icons.power_settings_new_rounded, size: 48),
-                SizedBox(width: 18),
+                SizedBox(
+                  width: 36,
+                  height: 36,
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(color: Color(0x33000000), borderRadius: BorderRadius.all(Radius.circular(10))),
+                    child: Icon(Icons.power_settings_new_rounded, size: 20),
+                  ),
+                ),
+                SizedBox(width: 12),
                 Expanded(
                   child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                    Text('Funga Programu', style: TextStyle(fontSize: 20, fontWeight: FontWeight.w500)),
-                    Text('Toka kwenye app', style: TextStyle(fontSize: 15)),
+                    Text('Funga Programu', style: TextStyle(fontSize: 14.5, fontWeight: FontWeight.w600)),
+                    Text('Toka kwenye app', style: TextStyle(fontSize: 12, color: Color(0xDDFFFFFF))),
                   ]),
                 ),
-                Icon(Icons.chevron_right, size: 32),
+                Icon(Icons.chevron_right, size: 18),
               ]),
             ),
           ),
@@ -95,62 +105,69 @@ class SettingsScreen extends StatelessWidget {
   }
 
   Widget _header() => const Padding(
-        padding: EdgeInsets.symmetric(vertical: 16),
+        padding: EdgeInsets.fromLTRB(2, 10, 2, 10),
         child: Row(children: [
-          Icon(Icons.play_arrow_rounded, color: MX.orange, size: 72),
-          SizedBox(width: 6),
+          Icon(Icons.play_arrow_rounded, color: MX.orange, size: 32),
+          SizedBox(width: 4),
           Expanded(
             child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              MixMaxLogo(size: 42),
-              SizedBox(height: 4),
-              Text('Burudani Isiyoisha', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w500)),
+              MixMaxLogo(size: 26),
+              SizedBox(height: 2),
+              Text('Burudani Isiyoisha', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w500, color: MX.textDim)),
             ]),
           ),
-          Icon(Icons.connected_tv_rounded, size: 80, color: MX.orange),
+          Icon(Icons.connected_tv_rounded, size: 30, color: MX.orange),
         ]),
       );
 
   Widget _circleIcon(IconData i) => Container(
-        width: 58,
-        height: 58,
-        decoration: const BoxDecoration(color: MX.orange, shape: BoxShape.circle),
-        child: Icon(i, size: 36),
+        width: 36,
+        height: 36,
+        decoration: BoxDecoration(color: MX.orange, borderRadius: BorderRadius.circular(10)),
+        child: Icon(i, size: 22, color: Colors.white),
+      );
+
+  Widget _tintedIcon(IconData i, Color color) => Container(
+        width: 36,
+        height: 36,
+        decoration: BoxDecoration(color: color.withAlpha(28), borderRadius: BorderRadius.circular(10)),
+        child: Icon(i, size: 20, color: color),
       );
 
   Widget _subscriptionCard(BuildContext context, AppState s) {
     final sub = s.subscription;
     return Container(
-      padding: const EdgeInsets.fromLTRB(14, 14, 12, 14),
+      padding: const EdgeInsets.fromLTRB(12, 12, 10, 12),
       decoration: BoxDecoration(
         color: MX.surface,
-        borderRadius: BorderRadius.circular(20),
-        border: Border.all(color: MX.orange, width: 2),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: MX.orange.withAlpha(180), width: 1.5),
       ),
       child: Row(children: [
-        const Icon(Icons.workspace_premium_rounded, color: MX.gold, size: 50),
+        const Icon(Icons.workspace_premium_rounded, color: MX.gold, size: 28),
         const SizedBox(width: 10),
         Expanded(
           child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            const Text('Hali ya Akaunti', style: TextStyle(fontSize: 17, fontWeight: FontWeight.w500)),
+            const Text('Hali ya Akaunti', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w500, color: MX.textDim)),
             FittedBox(
               fit: BoxFit.scaleDown,
-              child: Text(sub?.planName ?? 'Hakuna kifurushi', style: const TextStyle(fontSize: 21, fontWeight: FontWeight.w500, color: MX.gold)),
+              child: Text(sub?.planName ?? 'Hakuna kifurushi', style: const TextStyle(fontSize: 15.5, fontWeight: FontWeight.w600, color: MX.gold)),
             ),
             FittedBox(
               fit: BoxFit.scaleDown,
               child: Text(
                 sub == null ? 'Lipia upate vituo vyote' : 'Muda unaoisha: ${Fmt.date(sub.expiresAt)}',
-                style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w400),
+                style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w400, color: MX.textDim),
               ),
             ),
           ]),
         ),
-        Container(width: 1, height: 60, color: MX.orange, margin: const EdgeInsets.symmetric(horizontal: 8)),
+        Container(width: 1, height: 42, color: MX.border, margin: const EdgeInsets.symmetric(horizontal: 8)),
         ElevatedButton.icon(
           onPressed: () => sub == null ? s.goToPayments() : _showDetails(context, s),
-          icon: const Icon(Icons.calendar_month_rounded, size: 20),
-          label: Text(sub == null ? 'Lipia Sasa' : 'Onyesha Maelezo', style: const TextStyle(fontSize: 13)),
-          style: ElevatedButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 14)),
+          icon: const Icon(Icons.calendar_month_rounded, size: 15),
+          label: Text(sub == null ? 'Lipia Sasa' : 'Maelezo', style: const TextStyle(fontSize: 12)),
+          style: ElevatedButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10), minimumSize: Size.zero),
         ),
       ]),
     );
@@ -167,8 +184,8 @@ class SettingsScreen extends StatelessWidget {
         initialChildSize: 0.6,
         maxChildSize: 0.9,
         builder: (_, scroll) => ListView(controller: scroll, padding: const EdgeInsets.fromLTRB(20, 0, 20, 24), children: [
-          const Text('Maelezo ya Kifurushi', style: TextStyle(fontSize: 22, fontWeight: FontWeight.w500)),
-          const SizedBox(height: 14),
+          const Text('Maelezo ya Kifurushi', style: TextStyle(fontSize: 17, fontWeight: FontWeight.w600)),
+          const SizedBox(height: 12),
           _kv('Kifurushi', sub.planName),
           _kv('Bei', 'Tsh ${Fmt.money(sub.price)}'),
           _kv('Kilianza', Fmt.date(sub.startsAt)),
@@ -182,8 +199,8 @@ class SettingsScreen extends StatelessWidget {
             },
             child: const Text('Ongeza Muda'),
           ),
-          const SizedBox(height: 22),
-          const Text('Historia ya Malipo', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w500)),
+          const SizedBox(height: 18),
+          const Text('Historia ya Malipo', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
           const SizedBox(height: 8),
           FutureBuilder<List<Payment>>(
             future: history,
@@ -212,10 +229,10 @@ class SettingsScreen extends StatelessWidget {
   }
 
   Widget _kv(String k, String v) => Padding(
-        padding: const EdgeInsets.symmetric(vertical: 6),
+        padding: const EdgeInsets.symmetric(vertical: 5),
         child: Row(children: [
-          Expanded(child: Text(k, style: const TextStyle(color: MX.textDim, fontSize: 16))),
-          Text(v, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w500)),
+          Expanded(child: Text(k, style: const TextStyle(color: MX.textDim, fontSize: 13.5))),
+          Text(v, style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600)),
         ]),
       );
 
@@ -224,18 +241,47 @@ class SettingsScreen extends StatelessWidget {
       context: context,
       builder: (ctx) => SafeArea(
         child: Column(mainAxisSize: MainAxisSize.min, children: [
-          const Text('Chagua Player', style: TextStyle(fontSize: 20, fontWeight: FontWeight.w500)),
-          const SizedBox(height: 8),
+          const Text('Chagua Player', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
+          const SizedBox(height: 6),
           for (final m in PlayerMode.values)
             ListTile(
-              leading: Icon(s.playerMode == m ? Icons.radio_button_checked : Icons.radio_button_off, color: MX.orange),
+              leading: Icon(s.playerMode == m ? Icons.radio_button_checked : Icons.radio_button_off, color: MX.orange, size: 20),
               title: Text(m == PlayerMode.internal ? 'MixMax Player' : 'Player ya Nje',
-                  style: const TextStyle(fontWeight: FontWeight.w500)),
-              subtitle: Text(m == PlayerMode.internal
-                  ? 'Inapendekezwa: kufuli, ubora wa picha na alama za mechi'
-                  : 'Fungua vituo kwa VLC, MX Player au nyingine'),
+                  style: const TextStyle(fontSize: 14.5, fontWeight: FontWeight.w500)),
+              subtitle: Text(
+                m == PlayerMode.internal
+                    ? 'Inapendekezwa: kufuli, ubora wa picha na alama za mechi'
+                    : 'Fungua vituo kwa VLC, MX Player au nyingine',
+                style: const TextStyle(fontSize: 12, color: MX.textDim),
+              ),
               onTap: () {
                 s.setPlayerMode(m);
+                Navigator.pop(ctx);
+              },
+            ),
+          const SizedBox(height: 10),
+        ]),
+      ),
+    );
+  }
+
+  void _chooseQuality(BuildContext context, AppState s) {
+    showModalBottomSheet(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          const Text('Ubora wa Picha', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
+          const Padding(
+            padding: EdgeInsets.fromLTRB(24, 4, 24, 6),
+            child: Text('Kila kituo kitaanza kwa ubora huu', textAlign: TextAlign.center, style: TextStyle(fontSize: 12.5, color: MX.textDim)),
+          ),
+          for (final q in QualityPref.values)
+            ListTile(
+              leading: Icon(s.quality == q ? Icons.radio_button_checked : Icons.radio_button_off, color: MX.orange, size: 20),
+              title: Text(q.label, style: const TextStyle(fontSize: 14.5, fontWeight: FontWeight.w500)),
+              subtitle: Text(q.hint, style: const TextStyle(fontSize: 12, color: MX.textDim)),
+              onTap: () {
+                s.setQuality(q);
                 Navigator.pop(ctx);
               },
             ),
@@ -345,26 +391,26 @@ class _Tile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Padding(
-      padding: const EdgeInsets.only(bottom: 12),
+      padding: const EdgeInsets.only(bottom: 8),
       child: Material(
         color: MX.surface,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20), side: const BorderSide(color: MX.border)),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14), side: const BorderSide(color: MX.border)),
         child: InkWell(
-          borderRadius: BorderRadius.circular(20),
+          borderRadius: BorderRadius.circular(14),
           onTap: onTap,
           child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
             child: Row(children: [
-              SizedBox(width: 60, child: Center(child: leading)),
-              const SizedBox(width: 14),
+              leading,
+              const SizedBox(width: 12),
               Expanded(
                 child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                  Text(title, style: const TextStyle(fontSize: 19, fontWeight: FontWeight.w500)),
-                  const SizedBox(height: 2),
-                  Text(subtitle, style: const TextStyle(fontSize: 15, color: MX.textDim)),
+                  Text(title, style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w500)),
+                  const SizedBox(height: 1),
+                  Text(subtitle, style: const TextStyle(fontSize: 12, color: MX.textDim)),
                 ]),
               ),
-              trailing ?? const Icon(Icons.chevron_right, size: 32),
+              trailing ?? const Icon(Icons.chevron_right, size: 18, color: MX.textDim),
             ]),
           ),
         ),
@@ -380,40 +426,40 @@ class AboutScreen extends StatelessWidget {
     final s = context.read<AppState>();
     return Scaffold(
       appBar: AppBar(title: const Text('Kuhusu MixMax')),
-      body: ListView(padding: const EdgeInsets.all(24), children: [
-        const Center(child: MixMaxLogo(size: 52)),
-        const SizedBox(height: 6),
-        const Center(child: Text('Burudani Isiyoisha', style: TextStyle(fontSize: 17, color: MX.textDim))),
-        const SizedBox(height: 10),
+      body: ListView(padding: const EdgeInsets.all(20), children: [
+        const Center(child: MixMaxLogo(size: 36)),
+        const SizedBox(height: 4),
+        const Center(child: Text('Burudani Isiyoisha', style: TextStyle(fontSize: 13.5, color: MX.textDim))),
+        const SizedBox(height: 8),
         FutureBuilder<PackageInfo>(
           future: PackageInfo.fromPlatform(),
           builder: (_, snap) => Center(
             child: Text(snap.hasData ? 'Toleo ${snap.data!.version} (${snap.data!.buildNumber})' : '',
-                style: const TextStyle(color: MX.textDim)),
+                style: const TextStyle(fontSize: 12.5, color: MX.textDim)),
           ),
         ),
-        const SizedBox(height: 24),
-        Text(s.config.aboutText, style: const TextStyle(fontSize: 16, height: 1.5)),
-        const SizedBox(height: 24),
+        const SizedBox(height: 18),
+        Text(s.config.aboutText, style: const TextStyle(fontSize: 14, height: 1.5)),
+        const SizedBox(height: 18),
         if (s.config.termsUrl.isNotEmpty)
           ListTile(
-            leading: const Icon(Icons.description_outlined, color: MX.orange),
-            title: const Text('Vigezo na Masharti'),
-            trailing: const Icon(Icons.open_in_new),
+            leading: const Icon(Icons.description_outlined, color: MX.orange, size: 20),
+            title: const Text('Vigezo na Masharti', style: TextStyle(fontSize: 14)),
+            trailing: const Icon(Icons.open_in_new, size: 18),
             onTap: () => _open(context, Uri.parse(s.config.termsUrl)),
           ),
         if (s.config.privacyUrl.isNotEmpty)
           ListTile(
-            leading: const Icon(Icons.privacy_tip_outlined, color: MX.orange),
-            title: const Text('Sera ya Faragha'),
-            trailing: const Icon(Icons.open_in_new),
+            leading: const Icon(Icons.privacy_tip_outlined, color: MX.orange, size: 20),
+            title: const Text('Sera ya Faragha', style: TextStyle(fontSize: 14)),
+            trailing: const Icon(Icons.open_in_new, size: 18),
             onTap: () => _open(context, Uri.parse(s.config.privacyUrl)),
           ),
         if (s.user != null)
           ListTile(
-            leading: const Icon(Icons.badge_outlined, color: MX.orange),
-            title: const Text('Namba ya Mteja'),
-            subtitle: Text('MX-${s.user!.id.toString().padLeft(6, '0')}'),
+            leading: const Icon(Icons.badge_outlined, color: MX.orange, size: 20),
+            title: const Text('Namba ya Mteja', style: TextStyle(fontSize: 14)),
+            subtitle: Text('MX-${s.user!.id.toString().padLeft(6, '0')}', style: const TextStyle(fontSize: 12.5)),
           ),
       ]),
     );

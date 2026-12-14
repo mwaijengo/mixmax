@@ -19,11 +19,17 @@ Future<void> openChannel(BuildContext context, Channel channel) async {
   if (!channel.isFree && !state.isSubscribed) {
     return showPaywall(context, channel);
   }
-  if (state.playerMode == PlayerMode.external) {
+  // DRM channels only play inside MixMax: outside players can't get the keys.
+  if (state.playerMode == PlayerMode.external && !channel.hasDrm) {
     try {
-      final streams = await state.streamsFor(channel.id);
-      final pick = streams.firstWhere((s) => s.label == state.preferredQuality, orElse: () => streams.first);
-      final ok = await launchExternalPlayer(pick.url, channel.name);
+      final stream = await state.streamFor(channel.id);
+      if (!context.mounted) return;
+      if (!stream.externalFriendly) {
+        // Needs Referer/Origin/DRM that outside players don't receive: use the MixMax player.
+        await Navigator.of(context).push(MaterialPageRoute(builder: (_) => PlayerScreen(channel: channel)));
+        return;
+      }
+      final ok = await launchExternalPlayer(stream.url, channel.name);
       if (!ok && context.mounted) showSnack(context, 'Hakuna player ya nje iliyopatikana. Badilisha kwenye Settings.');
     } on ApiException catch (e) {
       if (!context.mounted) return;
@@ -55,23 +61,23 @@ Future<void> showPaywall(BuildContext context, Channel? channel) {
         padding: const EdgeInsets.fromLTRB(24, 0, 24, 24),
         child: Column(mainAxisSize: MainAxisSize.min, children: [
           Container(
-            width: 72,
-            height: 72,
+            width: 56,
+            height: 56,
             decoration: BoxDecoration(color: MX.orange.withAlpha(40), shape: BoxShape.circle),
-            child: const Icon(Icons.lock_rounded, color: MX.orange, size: 36),
+            child: const Icon(Icons.lock_rounded, color: MX.orange, size: 26),
           ),
-          const SizedBox(height: 16),
+          const SizedBox(height: 12),
           Text(
             channel == null ? 'Kifurushi kinahitajika' : 'Tazama ${channel.name}',
-            style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w500),
+            style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w600),
           ),
-          const SizedBox(height: 8),
+          const SizedBox(height: 6),
           const Text(
             'Lipia kifurushi kuanzia Tsh 3,000 kwa wiki upate vituo vyote, mpira live na burudani bila kikomo.',
             textAlign: TextAlign.center,
-            style: TextStyle(color: MX.textDim, fontSize: 15),
+            style: TextStyle(color: MX.textDim, fontSize: 13),
           ),
-          const SizedBox(height: 22),
+          const SizedBox(height: 18),
           SizedBox(
             width: double.infinity,
             child: ElevatedButton(

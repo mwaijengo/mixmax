@@ -47,7 +47,11 @@ r.delete('/fixtures/:id', (req, res) => {
 // table -> allowed columns (API uses snake_case column names directly)
 const TABLES = {
   categories: { pk: 'id', cols: ['id', 'name', 'sort'] },
-  channels: { pk: 'id', cols: ['slug', 'name', 'thumb_style', 'logo_url', 'category_id', 'is_featured', 'is_free', 'is_active', 'is_live', 'streams', 'sort'] },
+  channels: {
+    pk: 'id',
+    cols: ['slug', 'name', 'thumb_style', 'logo_url', 'category_id', 'is_featured', 'is_free', 'is_active', 'is_live', 'sort',
+      'stream_url', 'stream_format', 'drm_type', 'drm_license_url', 'drm_keys', 'referer', 'origin', 'user_agent'],
+  },
   banners: { pk: 'id', cols: ['title', 'subtitle', 'image_url', 'cta_label', 'channel_id', 'sort', 'is_active'] },
   leagues: { pk: 'id', cols: ['id', 'name', 'country', 'logo_url', 'sort'] },
   fixtures: { pk: 'id', cols: ['league_id', 'home_team', 'home_short', 'home_logo', 'away_team', 'away_short', 'away_logo', 'kickoff_at', 'channel_id', 'status', 'home_score', 'away_score', 'minute'] },
@@ -59,11 +63,33 @@ function clean(table, body) {
   for (const c of TABLES[table].cols) {
     if (body[c] === undefined) continue;
     let v = body[c];
-    if (c === 'streams' && typeof v !== 'string') v = JSON.stringify(v);
     if (typeof v === 'boolean') v = v ? 1 : 0;
     out[c] = v;
   }
+  if (table === 'channels') checkChannel(out);
   return out;
+}
+
+const ENUMS = { stream_format: ['auto', 'hls', 'dash', 'other'], drm_type: ['none', 'clearkey', 'widevine'] };
+
+/** Rejects channel values the player could not use. Throws Error with an admin-facing message. */
+function checkChannel(d) {
+  for (const [k, allowed] of Object.entries(ENUMS)) {
+    if (d[k] !== undefined && d[k] !== null && !allowed.includes(d[k])) throw new Error(`${k} must be one of: ${allowed.join(', ')}`);
+    if (d[k] === null) delete d[k]; // NOT NULL columns keep their default
+  }
+  for (const k of ['stream_url', 'drm_license_url', 'referer', 'origin']) {
+    if (d[k] === undefined || d[k] === null) continue;
+    d[k] = String(d[k]).trim() || null;
+    if (d[k] && !/^https?:\/\//i.test(d[k])) throw new Error(`${k} must start with http:// or https://`);
+  }
+  if (d.drm_keys !== undefined && d.drm_keys !== null) {
+    const pairs = String(d.drm_keys).split(/[\s,]+/).filter(Boolean);
+    for (const p of pairs) {
+      if (!/^[0-9a-f]{32}:[0-9a-f]{32}$/i.test(p)) throw new Error(`ClearKey "${p}" must be KID:KEY, each 32 hex characters`);
+    }
+    d.drm_keys = pairs.map((p) => p.toLowerCase()).join('\n') || null;
+  }
 }
 
 for (const table of Object.keys(TABLES)) {
@@ -77,7 +103,8 @@ for (const table of Object.keys(TABLES)) {
   });
 
   r.post(`/${table}`, (req, res) => {
-    const data = clean(table, req.body || {});
+    let data;
+    try { data = clean(table, req.body || {}); } catch (e) { return res.status(400).json({ error: e.message }); }
     const keys = Object.keys(data);
     if (!keys.length) return res.status(400).json({ error: 'empty body' });
     try {
@@ -91,7 +118,8 @@ for (const table of Object.keys(TABLES)) {
   });
 
   r.patch(`/${table}/:id`, (req, res) => {
-    const data = clean(table, req.body || {});
+    let data;
+    try { data = clean(table, req.body || {}); } catch (e) { return res.status(400).json({ error: e.message }); }
     delete data[pk];
     const keys = Object.keys(data);
     if (!keys.length) return res.status(400).json({ error: 'empty body' });
@@ -109,6 +137,72 @@ for (const table of Object.keys(TABLES)) {
     const info = db.prepare(`DELETE FROM ${table} WHERE ${pk} = ?`).run(req.params.id);
     info.changes ? res.json({ ok: true }) : res.status(404).json({ error: 'not found' });
   });
+}
+
+/**
+ * Opens a stream link from the server with the channel's headers and reports what it found:
+ * HLS master (with qualities), single-quality HLS, DASH, encryption hints. Used by "Check stream" in the admin.
+ */
+r.post('/stream-check', async (req, res) => {
+  const url = String(req.body?.url || '').trim();
+  if (!/^https?:\/\//i.test(url)) return res.status(400).json({ error: 'Enter a link that starts with http:// or https://' });
+  const headers = {};
+  if (req.body?.referer) headers.Referer = String(req.body.referer);
+  if (req.body?.origin) headers.Origin = String(req.body.origin);
+  headers['User-Agent'] = String(req.body?.user_agent || '') || 'MixMax/1.0 (Android)';
+  const started = Date.now();
+  try {
+    const resp = await fetch(url, { headers, redirect: 'follow', signal: AbortSignal.timeout(10_000) });
+    const type = resp.headers.get('content-type') || '';
+    const reader = resp.body?.getReader();
+    let text = '';
+    // Manifests are small; never read more than 512 KB of whatever the link returns.
+    while (reader && text.length < 512 * 1024) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      text += Buffer.from(value).toString('utf8');
+    }
+    reader?.cancel().catch(() => {});
+    res.json({ ok: resp.ok, status: resp.status, ms: Date.now() - started, contentType: type, finalUrl: resp.url, ...inspectManifest(text) });
+  } catch (e) {
+    res.json({ ok: false, status: 0, ms: Date.now() - started, error: e.name === 'TimeoutError' ? 'No answer within 10 seconds' : e.message });
+  }
+});
+
+function inspectManifest(text) {
+  if (text.startsWith('#EXTM3U')) {
+    const byKey = new Map(); // one row per height (or per bitrate when there is no resolution)
+    for (const [, attrs] of text.matchAll(/#EXT-X-STREAM-INF:([^\n]*)/g)) {
+      const height = Number(/RESOLUTION=\d+x(\d+)/.exec(attrs)?.[1]) || null;
+      const bandwidth = Number(/(?:^|,)BANDWIDTH=(\d+)/.exec(attrs)?.[1]) || null;
+      const key = height ?? `bw${bandwidth}`;
+      if (!byKey.has(key) || (bandwidth || 0) > (byKey.get(key).bandwidth || 0)) byKey.set(key, { height, bandwidth });
+    }
+    const variants = [...byKey.values()].sort((a, b) => (b.height || 0) - (a.height || 0) || (b.bandwidth || 0) - (a.bandwidth || 0));
+    const method = /#EXT-X-(?:SESSION-)?KEY:[^\n]*METHOD=([A-Z0-9-]+)/.exec(text)?.[1];
+    return {
+      kind: text.includes('#EXT-X-STREAM-INF') ? 'hls-master' : 'hls-media',
+      variants,
+      encryption: method && method !== 'NONE' ? method : null,
+    };
+  }
+  if (/<MPD[\s>]/.test(text)) {
+    const byHeight = new Map();
+    for (const [tag] of text.matchAll(/<Representation\b[^>]*>/g)) {
+      const h = Number(/\sheight="(\d+)"/.exec(tag)?.[1]);
+      if (!h) continue; // audio / text tracks
+      const bw = Number(/\sbandwidth="(\d+)"/.exec(tag)?.[1]) || null;
+      if (!byHeight.has(h) || (bw || 0) > (byHeight.get(h) || 0)) byHeight.set(h, bw);
+    }
+    const variants = [...byHeight].sort((a, b) => b[0] - a[0]).map(([height, bandwidth]) => ({ height, bandwidth }));
+    const schemes = [];
+    if (/edef8ba9-79d6-4ace-a3c8-27dcd51d21ed/i.test(text)) schemes.push('widevine');
+    if (/e2719d58-a985-b3c9-781a-b030af78d30e|1077efec-c0b2-4d02-ace3-3c1e52e2fb4b/i.test(text)) schemes.push('clearkey');
+    if (/9a04f079-9840-4286-ab92-e65be0885f95/i.test(text)) schemes.push('playready');
+    const encrypted = /<ContentProtection/i.test(text);
+    return { kind: 'dash', variants, encryption: encrypted ? (schemes.join(', ') || 'cenc') : null };
+  }
+  return { kind: 'unknown', variants: [], encryption: null };
 }
 
 /* App config: whatsapp, support phone, version, apk url, about, terms... */

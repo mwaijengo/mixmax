@@ -87,9 +87,10 @@ r.get('/channels/:id/stream', requireUser, (req, res) => {
   if (!row.is_free && !sub) {
     return res.status(402).json({ error: 'subscription_required', message: 'Lipia kifurushi ili kutazama kituo hiki' });
   }
-  const streams = S.parseStreams(row.streams);
-  if (!streams.length) return res.status(503).json({ error: 'no_stream', message: 'Kituo hiki hakipatikani kwa sasa' });
-  res.json({ channel: S.channel(row), streams });
+  const stream = S.stream(row);
+  if (!stream) return res.status(503).json({ error: 'no_stream', message: 'Kituo hiki hakipatikani kwa sasa' });
+  // `streams` keeps app versions from before the single-link change working (plain links only).
+  res.json({ channel: S.channel(row), stream, streams: [{ label: 'Auto', url: stream.url }] });
 });
 
 r.get('/channels/:id/live-match', (req, res) => {

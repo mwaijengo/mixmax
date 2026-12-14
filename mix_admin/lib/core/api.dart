@@ -37,7 +37,7 @@ class AdminApi {
     try {
       res = await http.Response.fromStream(await _client.send(req).timeout(const Duration(seconds: 25)));
     } on TimeoutException {
-      throw ApiError(0, 'The server took too long to respond. Is the backend running on port 4000?');
+      throw ApiError(0, 'The server took too long to respond. Try again.');
     } catch (_) {
       throw ApiError(0, 'Cannot reach the server. Check your internet connection and try again.');
     }

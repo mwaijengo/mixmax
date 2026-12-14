@@ -19,6 +19,7 @@ dependencies:
   url_launcher: ^6.3.1
   package_info_plus: ^8.1.0
   android_intent_plus: ^5.2.0
+  better_player_plus: ^1.0.8
 
 dev_dependencies:
   flutter_test:

@@ -1,5 +1,3 @@
-import 'dart:convert';
-
 import 'package:flutter/material.dart';
 
 import '../core/api.dart';
@@ -8,6 +6,7 @@ import '../core/theme.dart';
 import '../widgets/form.dart';
 import '../widgets/resource_page.dart';
 import '../widgets/ui.dart';
+import 'channel_editor.dart';
 
 bool _on(dynamic v) => v == 1 || v == true;
 
@@ -49,82 +48,31 @@ class ChannelsPage extends StatelessWidget {
           onPressed: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const CategoriesPage())),
         ),
       ],
-      search: (r) => '${r['name']} ${r['slug']}',
+      search: (r) => '${r['name']} ${r['slug']} ${r['stream_url'] ?? ''}',
       filters: [
         FilterSpec('Free', (r) => _on(r['is_free'])),
         FilterSpec('Featured', (r) => _on(r['is_featured'])),
+        FilterSpec('DRM', (r) => (r['drm_type'] ?? 'none') != 'none'),
+        FilterSpec('No stream', (r) => (r['stream_url'] ?? '').toString().trim().isEmpty),
         FilterSpec('Hidden', (r) => !_on(r['is_active'])),
       ],
-      createDefaults: const {'is_active': true, 'is_live': true, 'thumb_style': 'text'},
-      fields: (api) async {
-        final cats = await api.list('/categories');
-        return [
-          const F('name', 'Channel name', FT.text, required: true, hint: 'e.g. Wasafi TV'),
-          const F(
-            'thumb_style',
-            'Thumbnail style',
-            FT.select,
-            required: true,
-            options: [
-              Opt('text', 'Text wordmark'),
-              Opt('url', 'Image URL'),
-              Opt('emoji', 'Emoji'),
-            ],
-            help: 'What users see on the channel card.',
-          ),
-          const F(
-            'logo_url',
-            'Thumbnail value',
-            FT.text,
-            hint: 'https://…/logo.png  or  📺',
-            help: 'Image URL when style is Image URL. One emoji when style is Emoji. Ignored for Text wordmark.',
-          ),
-          F('category_id', 'Category', FT.select, options: [const Opt(null, 'No category'), for (final c in cats) Opt(c['id'], c['name'].toString())]),
-          const F('streams', 'Streams', FT.streams, help: 'Add one or more HLS (.m3u8) links, e.g. HD and SD.'),
-          const F('is_free', 'Free for everyone', FT.toggle, help: 'Plays without a subscription and shows a BURE tag.'),
-          const F('is_featured', 'Featured on Home', FT.toggle, help: 'Shown in the “Chaneli za Bure” row.'),
-          const F('is_live', 'Show LIVE badge', FT.toggle),
-          const F('is_active', 'Visible in the app', FT.toggle, help: 'Turn off to hide without deleting.'),
-          const F('sort', 'Order', FT.number, hint: '0', help: 'Smaller numbers appear first.'),
-          const F('slug', 'Slug', FT.text, help: 'Unique ID. Filled from the name when empty.'),
-        ];
-      },
-      beforeSave: (d, create) {
-        if (d['slug'] == null) {
-          if (create && d['name'] != null) {
-            d['slug'] = Fmt.slug(d['name'].toString());
-          } else {
-            d.remove('slug');
-          }
-        }
-        final style = (d['thumb_style'] ?? 'text').toString();
-        d['thumb_style'] = style;
-        final val = d['logo_url']?.toString().trim();
-        if (style == 'text') {
-          d['logo_url'] = null;
-        } else if (val == null || val.isEmpty) {
-          d['logo_url'] = null;
-          if (style == 'url' || style == 'emoji') d['thumb_style'] = 'text';
-        } else {
-          d['logo_url'] = val;
-        }
-        return d;
-      },
+      editor: openChannelEditor,
+      fields: (_) => const [],
       rowBuilder: (ctx, r, _) {
-        var n = 0;
-        try {
-          n = (jsonDecode(r['streams']?.toString() ?? '[]') as List).length;
-        } catch (_) {}
-        final style = (r['thumb_style'] ?? 'text').toString();
+        final url = (r['stream_url'] ?? '').toString().trim();
+        final drm = (r['drm_type'] ?? 'none').toString();
+        final host = Uri.tryParse(url)?.host ?? '';
         return _row(
           leading: _channelThumb(r, size: 46),
           title: r['name'].toString(),
-          subtitle: '${r['category_id'] ?? 'no category'} · $n stream${n == 1 ? '' : 's'} · $style',
+          subtitle: [r['category_id'] ?? 'no category', if (host.isNotEmpty) host].join(' · '),
           pills: [
+            if (url.isEmpty) const Pill('NO STREAM', color: C.bad),
+            if (drm != 'none') Pill(drm.toUpperCase(), color: C.accent),
+            if ((r['referer'] ?? r['origin']) != null) const Pill('HEADERS'),
             if (_on(r['is_free'])) const Pill('FREE', color: C.ok),
             if (_on(r['is_featured'])) const Pill('FEATURED', color: C.accent),
             if (!_on(r['is_active'])) const Pill('HIDDEN', color: C.warn),
-            if (n == 0) const Pill('NO STREAM', color: C.bad),
           ],
         );
       },

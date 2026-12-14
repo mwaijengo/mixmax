@@ -11,7 +11,8 @@ class Channel {
   final bool isFeatured;
   final bool isFree;
   final bool isLive;
-  final List<String> qualities;
+  /// Protected stream: plays only in the MixMax player.
+  final bool hasDrm;
 
   Channel({
     required this.id,
@@ -23,7 +24,7 @@ class Channel {
     this.isFeatured = false,
     this.isFree = false,
     this.isLive = true,
-    this.qualities = const [],
+    this.hasDrm = false,
   });
 
   bool get useEmoji => thumbStyle == 'emoji' && logoUrl != null && logoUrl!.trim().isNotEmpty;
@@ -44,16 +45,74 @@ class Channel {
       isFeatured: j['isFeatured'] == true,
       isFree: j['isFree'] == true,
       isLive: j['isLive'] != false,
-      qualities: ((j['qualities'] as List?) ?? const []).map((e) => e.toString()).toList(),
+      hasDrm: j['hasDrm'] == true,
     );
   }
 }
 
-class StreamSource {
-  final String label;
+/// The one link for a channel. HD/SD are variants inside it, picked by the player.
+class StreamInfo {
   final String url;
-  StreamSource(this.label, this.url);
-  factory StreamSource.fromJson(Map<String, dynamic> j) => StreamSource(j['label'].toString(), j['url'].toString());
+  /// auto | hls | dash | other
+  final String format;
+  final DrmInfo? drm;
+  /// Referer / Origin / User-Agent the stream server expects.
+  final Map<String, String> headers;
+
+  StreamInfo({required this.url, this.format = 'auto', this.drm, this.headers = const {}});
+
+  bool get isDash => format == 'dash' || (format == 'auto' && url.toLowerCase().contains('.mpd'));
+  bool get isHls => format == 'hls' || (format == 'auto' && url.toLowerCase().contains('.m3u8'));
+
+  /// Only a plain link (no DRM, no special headers) can be handed to an outside player.
+  bool get externalFriendly => drm == null && headers.keys.every((k) => k == 'User-Agent');
+
+  factory StreamInfo.fromJson(Map<String, dynamic> j) => StreamInfo(
+        url: j['url'].toString(),
+        format: (j['format'] ?? 'auto').toString(),
+        drm: j['drm'] is Map ? DrmInfo.fromJson(Map<String, dynamic>.from(j['drm'] as Map)) : null,
+        headers: {
+          for (final e in ((j['headers'] as Map?) ?? const {}).entries)
+            if (e.value != null && e.value.toString().isNotEmpty) e.key.toString(): e.value.toString(),
+        },
+      );
+}
+
+class DrmInfo {
+  /// clearkey | widevine
+  final String type;
+  final String? licenseUrl;
+  /// ClearKey pairs as hex.
+  final List<({String kid, String key})> keys;
+  DrmInfo({required this.type, this.licenseUrl, this.keys = const []});
+
+  factory DrmInfo.fromJson(Map<String, dynamic> j) => DrmInfo(
+        type: j['type'].toString(),
+        licenseUrl: j['licenseUrl'] as String?,
+        keys: [
+          for (final k in (j['keys'] as List? ?? const []))
+            if (k is Map) (kid: k['kid'].toString(), key: k['key'].toString()),
+        ],
+      );
+}
+
+/// The user's default picture quality. The player picks the matching variant of the stream.
+enum QualityPref {
+  auto('Auto', 'Inabadilika kulingana na mtandao wako'),
+  high('Juu (HD)', 'Picha bora zaidi, hutumia data nyingi'),
+  medium('Wastani', 'Karibu 480p, uwiano wa picha na data'),
+  low('Chini', 'Okoa data, picha ndogo');
+
+  const QualityPref(this.label, this.hint);
+  final String label;
+  final String hint;
+
+  static QualityPref parse(String? v) => switch (v?.toLowerCase()) {
+        'high' || 'hd' => QualityPref.high,
+        'medium' => QualityPref.medium,
+        'low' || 'sd' => QualityPref.low,
+        _ => QualityPref.auto,
+      };
 }
 
 class Category {

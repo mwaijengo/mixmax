@@ -6,13 +6,9 @@
 const db = require('./db');
 const config = require('./config');
 
-const TEST_HLS = 'https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8';
 const TEST_HLS_2 = 'https://devstreaming-cdn.apple.com/videos/streaming/examples/img_bipbop_adv_example_ts/master.m3u8';
-const streams = [
-  { label: 'Auto', url: TEST_HLS_2 },
-  { label: 'HD', url: TEST_HLS },
-  { label: 'SD', url: TEST_HLS },
-];
+// One multi-quality (master) playlist per channel; the player offers its HD/SD variants.
+const STREAM_URL = TEST_HLS_2;
 
 const categories = [
   ['tanzania', 'Tanzania', 1], ['sports', 'Sports', 2], ['movies', 'Movies', 3], ['news', 'News', 4],
@@ -75,11 +71,11 @@ function seed() {
     const insCat = db.prepare('INSERT INTO categories (id, name, sort) VALUES (?, ?, ?)');
     categories.forEach((c) => insCat.run(...c));
 
-    const insCh = db.prepare(`INSERT INTO channels (slug, name, category_id, is_featured, is_free, streams, sort)
+    const insCh = db.prepare(`INSERT INTO channels (slug, name, category_id, is_featured, is_free, stream_url, sort)
                               VALUES (?, ?, ?, ?, ?, ?, ?)`);
     const ids = {};
     channels.forEach(([slug, name, cat, f, free], i) => {
-      ids[slug] = insCh.run(slug, name, cat, f, free, JSON.stringify(streams), i).lastInsertRowid;
+      ids[slug] = insCh.run(slug, name, cat, f, free, STREAM_URL, i).lastInsertRowid;
     });
 
     const insBanner = db.prepare(`INSERT INTO banners (title, subtitle, image_url, channel_id, sort) VALUES (?, ?, ?, ?, ?)`);

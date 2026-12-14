@@ -155,7 +155,23 @@ addColumn('fixtures', 'ext_id', 'TEXT');                       // id at the spor
 addColumn('fixtures', 'source', "TEXT NOT NULL DEFAULT 'manual'"); // manual | demo | sportsdb
 addColumn('leagues', 'ext_id', 'TEXT');
 addColumn('channels', 'thumb_style', "TEXT NOT NULL DEFAULT 'text'"); // text | url | emoji
+// One stream per channel: the player picks HD/SD from the variants inside it.
+addColumn('channels', 'stream_url', 'TEXT');
+addColumn('channels', 'stream_format', "TEXT NOT NULL DEFAULT 'auto'");   // auto | hls | dash | other
+addColumn('channels', 'drm_type', "TEXT NOT NULL DEFAULT 'none'");        // none | clearkey | widevine
+addColumn('channels', 'drm_license_url', 'TEXT');                        // Widevine (or ClearKey) license server
+addColumn('channels', 'drm_keys', 'TEXT');                               // ClearKey "kid:key" pairs (hex), one per line
+addColumn('channels', 'referer', 'TEXT');
+addColumn('channels', 'origin', 'TEXT');
+addColumn('channels', 'user_agent', 'TEXT');
 db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_fixtures_ext ON fixtures(ext_id)');
+// Move channels from the old multi-link list to the single stream URL (prefer an "Auto" link).
+for (const ch of db.prepare("SELECT id, streams FROM channels WHERE stream_url IS NULL OR TRIM(stream_url) = ''").all()) {
+  let list = [];
+  try { list = JSON.parse(ch.streams || '[]'); } catch { /* ignore bad JSON */ }
+  const pick = list.find((s) => /auto/i.test(s?.label || '')) || list[0];
+  if (pick?.url) db.prepare('UPDATE channels SET stream_url = ? WHERE id = ?').run(String(pick.url).trim(), ch.id);
+}
 // Existing channels that already have a logo URL should keep showing the image.
 db.prepare(`UPDATE channels SET thumb_style = 'url' WHERE thumb_style = 'text' AND logo_url IS NOT NULL AND TRIM(logo_url) != ''`).run();
 

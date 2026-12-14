@@ -98,27 +98,24 @@ class _BannerCarouselState extends State<_BannerCarousel> {
   Widget build(BuildContext context) {
     if (widget.banners.isEmpty) return const SizedBox(height: 8);
     return Column(children: [
-      LayoutBuilder(
-        builder: (ctx, c) => SizedBox(
-          // Original 2.35:1 banner height plus 50px.
-          height: (c.maxWidth - 28) / 2.35 + 50,
-          child: PageView.builder(
-            controller: _pc,
-            itemCount: widget.banners.length,
-            onPageChanged: (i) => setState(() => _index = i),
-            itemBuilder: (ctx, i) => Padding(padding: const EdgeInsets.symmetric(horizontal: 14), child: _BannerCard(item: widget.banners[i])),
-          ),
+      SizedBox(
+        height: 300,
+        child: PageView.builder(
+          controller: _pc,
+          itemCount: widget.banners.length,
+          onPageChanged: (i) => setState(() => _index = i),
+          itemBuilder: (ctx, i) => Padding(padding: const EdgeInsets.symmetric(horizontal: 14), child: _BannerCard(item: widget.banners[i])),
         ),
       ),
-      const SizedBox(height: 12),
+      const SizedBox(height: 8),
       Row(mainAxisAlignment: MainAxisAlignment.center, children: [
         for (var i = 0; i < widget.banners.length; i++)
           AnimatedContainer(
             duration: const Duration(milliseconds: 250),
-            margin: const EdgeInsets.symmetric(horizontal: 4),
-            width: i == _index ? 34 : 12,
-            height: 12,
-            decoration: BoxDecoration(color: i == _index ? MX.orange : const Color(0xFF6B6B70), borderRadius: BorderRadius.circular(8)),
+            margin: const EdgeInsets.symmetric(horizontal: 3),
+            width: i == _index ? 22 : 7,
+            height: 7,
+            decoration: BoxDecoration(color: i == _index ? MX.orange : const Color(0xFF6B6B70), borderRadius: BorderRadius.circular(6)),
           ),
       ]),
     ]);
@@ -149,7 +146,7 @@ class _BannerCard extends StatelessWidget {
         if (item.imageUrl != null && item.imageUrl!.isNotEmpty)
           CachedNetworkImage(imageUrl: item.imageUrl!, fit: BoxFit.cover, errorWidget: (_, __, ___) => const SizedBox())
         else
-          const Positioned(right: -20, bottom: -30, child: Icon(Icons.live_tv_rounded, size: 220, color: Color(0x33FFFFFF))),
+          const Positioned(right: -12, bottom: -20, child: Icon(Icons.live_tv_rounded, size: 150, color: Color(0x33FFFFFF))),
         // Plain banner: no text, no button. Tapping still opens the banner's channel.
         Positioned.fill(
           child: Material(

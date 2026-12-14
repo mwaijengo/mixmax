@@ -2,6 +2,37 @@ function parseStreams(raw) {
   try { return JSON.parse(raw || '[]'); } catch { return []; }
 }
 
+/** The single stream link (falls back to the first link of the old multi-link list). */
+function streamUrl(row) {
+  const u = String(row.stream_url || '').trim();
+  if (u) return u;
+  return parseStreams(row.streams)[0]?.url || null;
+}
+
+/**
+ * Everything the player needs for one channel. Only ever sent to users allowed to watch it.
+ * drm.keys are ClearKey pairs as hex { kid, key }.
+ */
+function stream(row) {
+  const url = streamUrl(row);
+  if (!url) return null;
+  const drmType = ['clearkey', 'widevine'].includes(row.drm_type) ? row.drm_type : 'none';
+  const keys = String(row.drm_keys || '').split(/\s+/).filter(Boolean).map((p) => {
+    const [kid, key] = p.split(':');
+    return { kid, key };
+  });
+  const headers = {};
+  if (row.referer) headers.Referer = row.referer;
+  if (row.origin) headers.Origin = row.origin;
+  if (row.user_agent) headers['User-Agent'] = row.user_agent;
+  return {
+    url,
+    format: ['hls', 'dash', 'other'].includes(row.stream_format) ? row.stream_format : 'auto',
+    drm: drmType === 'none' ? null : { type: drmType, licenseUrl: row.drm_license_url || null, keys },
+    headers,
+  };
+}
+
 function channel(row, { withStreams = false } = {}) {
   // text = styled channel name, url = logo_url image, emoji = logo_url holds the emoji character(s)
   let thumbStyle = String(row.thumb_style || '').toLowerCase();
@@ -18,9 +49,9 @@ function channel(row, { withStreams = false } = {}) {
     isFeatured: !!row.is_featured,
     isFree: !!row.is_free,
     isLive: !!row.is_live,
-    qualities: parseStreams(row.streams).map((s) => s.label),
+    hasDrm: ['clearkey', 'widevine'].includes(row.drm_type),
   };
-  if (withStreams) out.streams = parseStreams(row.streams);
+  if (withStreams) out.stream = stream(row);
   return out;
 }
 
@@ -74,4 +105,4 @@ function payment(row) {
   };
 }
 
-module.exports = { channel, banner, fixture, plan, payment, parseStreams };
+module.exports = { channel, stream, banner, fixture, plan, payment, parseStreams };

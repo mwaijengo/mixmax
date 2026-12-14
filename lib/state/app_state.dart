@@ -33,7 +33,7 @@ class AppState extends ChangeNotifier {
 
   // Preferences
   PlayerMode playerMode = PlayerMode.internal;
-  String? preferredQuality;
+  QualityPref quality = QualityPref.auto;
 
   // Navigation (bottom tabs) - lets any screen jump to a tab, e.g. paywall -> Malipo.
   final ValueNotifier<int> tab = ValueNotifier(0);
@@ -55,7 +55,7 @@ class AppState extends ChangeNotifier {
   Future<void> bootstrap() async {
     _prefs = await SharedPreferences.getInstance();
     playerMode = _prefs.getString('playerMode') == 'external' ? PlayerMode.external : PlayerMode.internal;
-    preferredQuality = _prefs.getString('quality');
+    quality = QualityPref.parse(_prefs.getString('quality'));
     api.token = _prefs.getString('token');
     await refreshAll();
   }
@@ -139,9 +139,13 @@ class AppState extends ChangeNotifier {
     return res.map((e) => Channel.fromJson(e as Map<String, dynamic>)).toList();
   }
 
-  Future<List<StreamSource>> streamsFor(int channelId) async {
+  Future<StreamInfo> streamFor(int channelId) async {
     final res = await api.get('/channels/$channelId/stream') as Map<String, dynamic>;
-    return (res['streams'] as List).map((e) => StreamSource.fromJson(e as Map<String, dynamic>)).toList();
+    if (res['stream'] is Map) return StreamInfo.fromJson(Map<String, dynamic>.from(res['stream'] as Map));
+    // Older server: first link of the multi-link list.
+    final old = (res['streams'] as List?) ?? const [];
+    if (old.isEmpty) throw ApiException(503, 'no_stream', 'Kituo hiki hakipatikani kwa sasa');
+    return StreamInfo(url: (old.first as Map)['url'].toString());
   }
 
   Future<Fixture?> liveMatch(int channelId) async {
@@ -191,8 +195,9 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> setPreferredQuality(String q) async {
-    preferredQuality = q;
-    await _prefs.setString('quality', q);
+  Future<void> setQuality(QualityPref q) async {
+    quality = q;
+    await _prefs.setString('quality', q.name);
+    notifyListeners();
   }
 }
