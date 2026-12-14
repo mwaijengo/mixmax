@@ -10,6 +10,7 @@ const config = require('../config');
 const providers = {
   mock: require('./mock'),
   azampay: require('./azampay'),
+  sonicpesa: require('./sonicpesa'),
 };
 
 function getProvider() {

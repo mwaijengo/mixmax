@@ -31,8 +31,13 @@ module.exports = {
     scheduleIntervalMin: parseInt(process.env.SPORTS_SCHEDULE_INTERVAL_MIN || '30', 10),
   },
   payments: {
-    provider: process.env.PAYMENT_PROVIDER || 'mock', // mock | azampay
+    provider: process.env.PAYMENT_PROVIDER || 'mock', // mock | azampay | sonicpesa
     callbackSecret: process.env.PAYMENT_CALLBACK_SECRET || '',
+    sonicpesa: {
+      // X-API-KEY (dashboard "API key" / sk_live_…) and X-API-SECRET
+      apiKey: process.env.SONICPESA_API_KEY || '',
+      apiSecret: process.env.SONICPESA_API_SECRET || '',
+    },
     azampay: {
       appName: process.env.AZAMPAY_APP_NAME || '',
       clientId: process.env.AZAMPAY_CLIENT_ID || '',

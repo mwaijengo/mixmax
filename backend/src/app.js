@@ -9,7 +9,11 @@ const app = express();
 app.set('trust proxy', 1);
 app.use(helmet());
 app.use(cors());
-app.use(express.json({ limit: '1mb' }));
+// Keep the raw body for SonicPesa webhook HMAC verification.
+app.use(express.json({
+  limit: '1mb',
+  verify: (req, _res, buf) => { req.rawBody = buf.toString('utf8'); },
+}));
 app.use(express.urlencoded({ extended: false }));
 if (config.env !== 'test') app.use(morgan(config.isProd ? 'combined' : 'dev'));
 app.use('/api', rateLimit({ windowMs: 60_000, limit: 300, standardHeaders: true, legacyHeaders: false }));

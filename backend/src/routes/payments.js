@@ -63,33 +63,56 @@ r.get('/', requireUser, (req, res) => {
   res.json(rows.map(S.payment));
 });
 
-r.get('/:reference', requireUser, (req, res) => {
-  const row = db.prepare('SELECT * FROM payments WHERE reference = ? AND user_id = ?').get(req.params.reference, req.user.id);
+r.get('/:reference', requireUser, async (req, res) => {
+  let row = db.prepare('SELECT * FROM payments WHERE reference = ? AND user_id = ?').get(req.params.reference, req.user.id);
   if (!row) return res.status(404).json({ error: 'not found' });
+
+  // Ask the provider for the latest status while we wait for USSD (covers localhost, where webhooks cannot reach us).
+  if (row.status === 'pending') {
+    try {
+      const provider = getProvider();
+      if (typeof provider.checkStatus === 'function') {
+        const result = await provider.checkStatus(row);
+        if (result) {
+          settle(result);
+          row = db.prepare('SELECT * FROM payments WHERE id = ?').get(row.id);
+        }
+      }
+    } catch (e) {
+      console.error('[payments] status check failed', row.reference, e.message);
+    }
+  }
+
   // Pending payments older than 10 minutes are considered abandoned.
   if (row.status === 'pending' && Date.now() - new Date(row.created_at + 'Z').getTime() > 10 * 60_000) {
     settle({ reference: row.reference, success: false, message: 'Muda wa malipo umeisha' });
-    return res.json(S.payment(db.prepare('SELECT * FROM payments WHERE id = ?').get(row.id)));
+    row = db.prepare('SELECT * FROM payments WHERE id = ?').get(row.id);
   }
   res.json(S.payment(row));
 });
 
-/** Provider webhook. Protected by a shared secret in the query string. */
+/** Provider webhook. AzamPay uses ?secret=; SonicPesa uses X-SonicPesa-Signature HMAC. */
 r.post('/callback/:provider', (req, res) => {
-  const secret = config.payments.callbackSecret;
-  if (secret) {
-    const given = Buffer.from(String(req.query.secret || ''));
-    const want = Buffer.from(secret);
-    if (given.length !== want.length || !crypto.timingSafeEqual(given, want)) {
-      return res.status(401).json({ error: 'unauthorized' });
-    }
-  } else if (config.isProd) {
-    return res.status(500).json({ error: 'PAYMENT_CALLBACK_SECRET not set' });
-  }
   const provider = getProvider();
   if (provider.name !== req.params.provider) return res.status(404).json({ error: 'unknown provider' });
+
+  if (typeof provider.verifyWebhook === 'function') {
+    if (!provider.verifyWebhook(req)) return res.status(401).json({ error: 'unauthorized' });
+  } else {
+    const secret = config.payments.callbackSecret;
+    if (secret) {
+      const given = Buffer.from(String(req.query.secret || ''));
+      const want = Buffer.from(secret);
+      if (given.length !== want.length || !crypto.timingSafeEqual(given, want)) {
+        return res.status(401).json({ error: 'unauthorized' });
+      }
+    } else if (config.isProd) {
+      return res.status(500).json({ error: 'PAYMENT_CALLBACK_SECRET not set' });
+    }
+  }
+
   const result = provider.parseCallback(req);
-  if (!result) return res.status(400).json({ error: 'bad payload' });
+  if (!result) return res.status(200).json({ ok: true, ignored: true }); // pending events: acknowledge
   const p = settle(result);
   if (!p) return res.status(404).json({ error: 'unknown reference' });
   res.json({ ok: true });

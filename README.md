@@ -23,7 +23,7 @@ mixmax/
 - Device-based login (JWT, no passwords).
 - Channels, categories, banners, leagues, fixtures, plans, remote app config.
 - Stream URLs are only released to subscribers (`/channels/:id/stream` → 402 otherwise).
-- Payments: `mock` provider for development, `azampay` provider for real mobile money. Callbacks are idempotent, and renewing early adds the new days on top of the old ones.
+- Payments: `mock` for development, `sonicpesa` (default for live) or `azampay` for real mobile money. Callbacks are idempotent, and renewing early adds the new days on top of the old ones.
 - Admin REST API (CRUD for all content, live score updates, grant plans, settle payments, stats).
 
 ---
@@ -49,12 +49,19 @@ docker run -d --name mixmax -p 4000:4000 --env-file backend/.env -v mixmax-data:
 ```
 Put it behind HTTPS (Nginx/Caddy/Cloudflare). Set `JWT_SECRET`, `ADMIN_API_KEY` and `PAYMENT_CALLBACK_SECRET` to long random values. The server refuses to start in production without the first two. Back up `data/mixmax.db`.
 
-### AzamPay
+### SonicPesa
+1. In `backend/.env` set `PAYMENT_PROVIDER=sonicpesa`, `SONICPESA_API_KEY` and `SONICPESA_API_SECRET` from the SonicPesa merchant dashboard (https://sonicpesa.com).
+2. Set webhook URL in the SonicPesa API settings to  
+   `{PUBLIC_URL}/api/payments/callback/sonicpesa`  
+   (example: `https://api.yourdomain.co.tz/api/payments/callback/sonicpesa`).
+3. The app also polls order status while waiting for USSD, so payments still settle on localhost even without a public webhook.
+4. Never commit live keys. Keep them in `.env` only.
+
+### AzamPay (optional)
 1. Fill in the `AZAMPAY_*` values and set `PAYMENT_PROVIDER=azampay`.
 2. In the AzamPay portal, set the callback URL to
    `https://api.yourdomain.co.tz/api/payments/callback/azampay?secret=<PAYMENT_CALLBACK_SECRET>`
 3. Test with sandbox numbers, then switch the URLs to live.
-4. Check `src/payments/azampay.js` against your merchant docs. Endpoint paths, provider codes and callback field names are noted there. The adapter is small, so swapping in Selcom or ClickPesa means writing one file with `initiate()` and `parseCallback()`.
 
 With `mock`, every payment succeeds after 4 s, except numbers ending in `000`, which fail.
 
