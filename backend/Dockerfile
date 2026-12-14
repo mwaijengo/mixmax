@@ -5,7 +5,7 @@ COPY package*.json ./
 RUN npm ci --omit=dev
 COPY src ./src
 ENV NODE_ENV=production
-# Railway injects PORT; attach a Railway Volume at /app/data for SQLite
 ENV DB_PATH=/app/data/mixmax.db
+RUN mkdir -p /app/data
 EXPOSE 4000
 CMD ["node", "src/server.js"]

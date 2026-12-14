@@ -3,9 +3,20 @@ const path = require('path');
 const Database = require('better-sqlite3');
 const config = require('./config');
 
-fs.mkdirSync(path.dirname(path.resolve(config.dbPath)), { recursive: true });
+function openDb(dbPath) {
+  fs.mkdirSync(path.dirname(path.resolve(dbPath)), { recursive: true });
+  return new Database(dbPath);
+}
 
-const db = new Database(config.dbPath);
+let db;
+try {
+  db = openDb(config.dbPath);
+} catch (err) {
+  // Volume / path issues on Railway must not take the API down.
+  const fallback = path.join('/tmp', 'mixmax.db');
+  console.error('[db] failed to open', config.dbPath, '-', err.message, '- falling back to', fallback);
+  db = openDb(fallback);
+}
 db.pragma('journal_mode = WAL');
 db.pragma('foreign_keys = ON');
 
