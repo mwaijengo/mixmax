@@ -1,0 +1,323 @@
+/**
+ * Admin API. Every request needs header:  X-Admin-Key: <ADMIN_API_KEY>
+ * Generic CRUD for content tables + helpers for live scores and subscriptions.
+ */
+const express = require('express');
+const { rateLimit } = require('express-rate-limit');
+const db = require('../db');
+const config = require('../config');
+const { requireAdmin, signAdmin, safeEqual } = require('../middleware/auth');
+const { grantPlan, activeSubscription } = require('../services/subscription');
+const { settle } = require('./payments');
+
+const r = express.Router();
+
+/* ---------- Login: the admin app only asks for the password ---------- */
+r.post('/login',
+  rateLimit({ windowMs: 60_000, limit: 10, standardHeaders: true, legacyHeaders: false, message: { error: 'too_many_attempts' } }),
+  (req, res) => {
+    const password = String(req.body?.password ?? '');
+    if (!config.adminPassword || !safeEqual(password, config.adminPassword)) {
+      return res.status(401).json({ error: 'wrong_password', message: 'Password si sahihi' });
+    }
+    res.json({ token: signAdmin(), expiresInHours: 12 });
+  });
+
+r.use(requireAdmin);
+
+/** Hand-editing score/status/teams/time of a synced match turns it into a manual one the sync leaves alone. */
+r.patch('/fixtures/:id', (req, _res, next) => {
+  const touched = ['status', 'home_score', 'away_score', 'minute', 'kickoff_at', 'home_team', 'away_team', 'league_id']
+    .some((k) => req.body && req.body[k] !== undefined);
+  if (touched) db.prepare("UPDATE fixtures SET source = 'manual' WHERE id = ? AND source = 'sportsdb'").run(req.params.id);
+  next();
+});
+
+/** Deleting a synced match must stick: remember it so the live-data sync does not re-create it. */
+r.delete('/fixtures/:id', (req, res) => {
+  const row = db.prepare('SELECT ext_id FROM fixtures WHERE id = ?').get(req.params.id);
+  if (!row) return res.status(404).json({ error: 'not found' });
+  db.transaction(() => {
+    if (row.ext_id) db.prepare('INSERT OR IGNORE INTO hidden_fixtures (ext_id) VALUES (?)').run(row.ext_id);
+    db.prepare('DELETE FROM fixtures WHERE id = ?').run(req.params.id);
+  })();
+  res.json({ ok: true });
+});
+
+// table -> allowed columns (API uses snake_case column names directly)
+const TABLES = {
+  categories: { pk: 'id', cols: ['id', 'name', 'sort'] },
+  channels: { pk: 'id', cols: ['slug', 'name', 'logo_url', 'category_id', 'is_featured', 'is_free', 'is_active', 'is_live', 'streams', 'sort'] },
+  banners: { pk: 'id', cols: ['title', 'subtitle', 'image_url', 'cta_label', 'channel_id', 'sort', 'is_active'] },
+  leagues: { pk: 'id', cols: ['id', 'name', 'country', 'logo_url', 'sort'] },
+  fixtures: { pk: 'id', cols: ['league_id', 'home_team', 'home_short', 'home_logo', 'away_team', 'away_short', 'away_logo', 'kickoff_at', 'channel_id', 'status', 'home_score', 'away_score', 'minute'] },
+  plans: { pk: 'id', cols: ['id', 'name', 'price', 'duration_days', 'is_popular', 'is_active', 'sort'] },
+};
+
+function clean(table, body) {
+  const out = {};
+  for (const c of TABLES[table].cols) {
+    if (body[c] === undefined) continue;
+    let v = body[c];
+    if (c === 'streams' && typeof v !== 'string') v = JSON.stringify(v);
+    if (typeof v === 'boolean') v = v ? 1 : 0;
+    out[c] = v;
+  }
+  return out;
+}
+
+for (const table of Object.keys(TABLES)) {
+  const { pk } = TABLES[table];
+
+  r.get(`/${table}`, (_req, res) => res.json(db.prepare(`SELECT * FROM ${table} ORDER BY 1`).all()));
+
+  r.get(`/${table}/:id`, (req, res) => {
+    const row = db.prepare(`SELECT * FROM ${table} WHERE ${pk} = ?`).get(req.params.id);
+    row ? res.json(row) : res.status(404).json({ error: 'not found' });
+  });
+
+  r.post(`/${table}`, (req, res) => {
+    const data = clean(table, req.body || {});
+    const keys = Object.keys(data);
+    if (!keys.length) return res.status(400).json({ error: 'empty body' });
+    try {
+      const info = db.prepare(`INSERT INTO ${table} (${keys.join(',')}) VALUES (${keys.map(() => '?').join(',')})`)
+        .run(...keys.map((k) => data[k]));
+      const id = data[pk] ?? info.lastInsertRowid;
+      res.status(201).json(db.prepare(`SELECT * FROM ${table} WHERE ${pk} = ?`).get(id));
+    } catch (e) {
+      res.status(400).json({ error: e.message });
+    }
+  });
+
+  r.patch(`/${table}/:id`, (req, res) => {
+    const data = clean(table, req.body || {});
+    delete data[pk];
+    const keys = Object.keys(data);
+    if (!keys.length) return res.status(400).json({ error: 'empty body' });
+    try {
+      const info = db.prepare(`UPDATE ${table} SET ${keys.map((k) => `${k} = ?`).join(',')} WHERE ${pk} = ?`)
+        .run(...keys.map((k) => data[k]), req.params.id);
+      if (!info.changes) return res.status(404).json({ error: 'not found' });
+      res.json(db.prepare(`SELECT * FROM ${table} WHERE ${pk} = ?`).get(req.params.id));
+    } catch (e) {
+      res.status(400).json({ error: e.message });
+    }
+  });
+
+  r.delete(`/${table}/:id`, (req, res) => {
+    const info = db.prepare(`DELETE FROM ${table} WHERE ${pk} = ?`).run(req.params.id);
+    info.changes ? res.json({ ok: true }) : res.status(404).json({ error: 'not found' });
+  });
+}
+
+/* App config: whatsapp, support phone, version, apk url, about, terms... */
+r.get('/config', (_req, res) => res.json(db.prepare('SELECT * FROM app_config').all()));
+r.put('/config', (req, res) => {
+  const up = db.prepare('INSERT INTO app_config (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value');
+  const tx = db.transaction((obj) => { for (const [k, v] of Object.entries(obj)) up.run(k, JSON.stringify(v)); });
+  tx(req.body || {});
+  res.json({ ok: true });
+});
+
+/* Users, payments, subscriptions */
+/** List users. ?q= name/phone/id, ?filter=all|active|expired|none, ?limit=&offset= */
+r.get('/users', (req, res) => {
+  const q = String(req.query.q || '').trim();
+  const filter = String(req.query.filter || 'all');
+  const limit = Math.min(parseInt(req.query.limit || '50', 10) || 50, 200);
+  const offset = Math.max(parseInt(req.query.offset || '0', 10) || 0, 0);
+  const now = new Date().toISOString();
+
+  const where = [];
+  const params = [];
+  if (q) {
+    where.push("(COALESCE(u.phone,'') LIKE ? OR COALESCE(u.name,'') LIKE ? OR CAST(u.id AS TEXT) = ?)");
+    params.push(`%${q}%`, `%${q}%`, q);
+  }
+  const lastExp = '(SELECT MAX(expires_at) FROM subscriptions s WHERE s.user_id = u.id)';
+  if (filter === 'active') { where.push(`${lastExp} > ?`); params.push(now); }
+  else if (filter === 'expired') { where.push(`${lastExp} <= ?`); params.push(now); }
+  else if (filter === 'none') where.push(`${lastExp} IS NULL`);
+  const w = where.length ? `WHERE ${where.join(' AND ')}` : '';
+
+  const total = db.prepare(`SELECT COUNT(*) n FROM users u ${w}`).get(...params).n;
+  const rows = db.prepare(`SELECT u.*, (SELECT COUNT(*) FROM payments p WHERE p.user_id = u.id AND p.status = 'success') AS paid_count
+                           FROM users u ${w} ORDER BY u.id DESC LIMIT ? OFFSET ?`).all(...params, limit, offset);
+  res.json({ total, items: rows.map((u) => ({ ...u, subscription: activeSubscription(u.id) })) });
+});
+
+r.get('/users/:id', (req, res) => {
+  const u = db.prepare('SELECT * FROM users WHERE id = ?').get(req.params.id);
+  if (!u) return res.status(404).json({ error: 'not found' });
+  res.json({
+    ...u,
+    subscription: activeSubscription(u.id),
+    subscriptions: db.prepare(`SELECT s.*, p.name AS plan_name FROM subscriptions s JOIN plans p ON p.id = s.plan_id
+                               WHERE s.user_id = ? ORDER BY s.id DESC LIMIT 50`).all(u.id),
+    payments: db.prepare('SELECT * FROM payments WHERE user_id = ? ORDER BY id DESC LIMIT 50').all(u.id),
+  });
+});
+
+r.patch('/users/:id', (req, res) => {
+  const u = db.prepare('SELECT * FROM users WHERE id = ?').get(req.params.id);
+  if (!u) return res.status(404).json({ error: 'not found' });
+  const name = req.body?.name !== undefined ? String(req.body.name).trim().slice(0, 80) : u.name;
+  const phone = req.body?.phone !== undefined ? String(req.body.phone).trim().slice(0, 20) : u.phone;
+  db.prepare('UPDATE users SET name = ?, phone = ? WHERE id = ?').run(name || null, phone || null, u.id);
+  res.json(db.prepare('SELECT * FROM users WHERE id = ?').get(u.id));
+});
+
+/** Ends the user's access right now. */
+r.post('/users/:id/revoke', (req, res) => {
+  const info = db.prepare('UPDATE subscriptions SET expires_at = ? WHERE user_id = ? AND expires_at > ?')
+    .run(new Date().toISOString(), req.params.id, new Date().toISOString());
+  res.json({ ok: true, revoked: info.changes });
+});
+
+r.delete('/users/:id', (req, res) => {
+  const info = db.prepare('DELETE FROM users WHERE id = ?').run(req.params.id);
+  info.changes ? res.json({ ok: true }) : res.status(404).json({ error: 'not found' });
+});
+
+r.post('/users/:id/grant', (req, res) => {
+  try {
+    res.json(grantPlan(Number(req.params.id), req.body?.planId, null));
+  } catch (e) {
+    res.status(400).json({ error: e.message });
+  }
+});
+
+r.get('/payments', (req, res) => {
+  const status = req.query.status;
+  const rows = status
+    ? db.prepare('SELECT * FROM payments WHERE status = ? ORDER BY id DESC LIMIT 500').all(status)
+    : db.prepare('SELECT * FROM payments ORDER BY id DESC LIMIT 500').all();
+  res.json(rows);
+});
+
+/** Manually confirm/fail a pending payment (e.g. after checking the provider portal). */
+r.post('/payments/:reference/settle', (req, res) => {
+  const p = settle({ reference: req.params.reference, success: !!req.body?.success, message: 'manual: ' + (req.body?.note || '') });
+  p ? res.json(p) : res.status(404).json({ error: 'not found' });
+});
+
+/** Payments with the payer's name/plan, for the admin list. */
+r.get('/payments-view', (req, res) => {
+  const status = req.query.status ? String(req.query.status) : null;
+  const rows = db.prepare(`SELECT p.*, u.name AS user_name, pl.name AS plan_name FROM payments p
+                           LEFT JOIN users u ON u.id = p.user_id LEFT JOIN plans pl ON pl.id = p.plan_id
+                           ${status ? 'WHERE p.status = ?' : ''} ORDER BY p.id DESC LIMIT 300`).all(...(status ? [status] : []));
+  res.json(rows);
+});
+
+/** Dashboard numbers + 7-day series (days in app time zone). */
+r.get('/stats', (_req, res) => {
+  const now = new Date().toISOString();
+  const off = `${config.tzOffset.startsWith('-') ? '-' : '+'}${parseInt(config.tzOffset.slice(1), 10)} hours`;
+  const days = [];
+  for (let i = 6; i >= 0; i--) {
+    const shifted = new Date(Date.now() + parseInt(off, 10) * 3600000 - i * 86400000);
+    days.push(shifted.toISOString().slice(0, 10));
+  }
+  const signupRows = db.prepare(`SELECT date(created_at, ?) d, COUNT(*) n FROM users GROUP BY d`).all(off);
+  const revenueRows = db.prepare(`SELECT date(updated_at, ?) d, SUM(amount) n FROM payments WHERE status = 'success' GROUP BY d`).all(off);
+  const sMap = Object.fromEntries(signupRows.map((x) => [x.d, x.n]));
+  const rMap = Object.fromEntries(revenueRows.map((x) => [x.d, x.n]));
+  const n = (sql, ...p) => db.prepare(sql).get(...p).n;
+  const users = n('SELECT COUNT(*) n FROM users');
+  const active = n('SELECT COUNT(DISTINCT user_id) n FROM subscriptions WHERE expires_at > ?', now);
+  res.json({
+    users,
+    activeSubscribers: active,
+    expiredUsers: n('SELECT COUNT(*) n FROM users u WHERE (SELECT MAX(expires_at) FROM subscriptions s WHERE s.user_id = u.id) <= ?', now),
+    newUsersToday: sMap[days[6]] || 0,
+    revenueTzs: n("SELECT COALESCE(SUM(amount),0) n FROM payments WHERE status = 'success'"),
+    revenue30dTzs: n("SELECT COALESCE(SUM(amount),0) n FROM payments WHERE status = 'success' AND updated_at >= datetime('now','-30 days')"),
+    pendingPayments: n("SELECT COUNT(*) n FROM payments WHERE status = 'pending'"),
+    failedPayments: n("SELECT COUNT(*) n FROM payments WHERE status = 'failed'"),
+    channels: n('SELECT COUNT(*) n FROM channels'),
+    activeChannels: n('SELECT COUNT(*) n FROM channels WHERE is_active = 1'),
+    liveMatches: n("SELECT COUNT(*) n FROM fixtures WHERE status = 'live'"),
+    upcomingMatches: n("SELECT COUNT(*) n FROM fixtures WHERE status = 'scheduled' AND kickoff_at >= ?", now),
+    notificationsSent: n('SELECT COUNT(*) n FROM notifications'),
+    series: days.map((d) => ({ date: d, signups: sMap[d] || 0, revenue: rMap[d] || 0 })),
+  });
+});
+
+/** Matches for the admin list with league/channel names. ?scope=live|upcoming|finished|all &q= */
+r.get('/matches', (req, res) => {
+  const scope = String(req.query.scope || 'all');
+  const q = String(req.query.q || '').trim();
+  const where = [];
+  const params = [];
+  if (scope === 'live') where.push("f.status = 'live'");
+  else if (scope === 'upcoming') where.push("f.status = 'scheduled'");
+  else if (scope === 'finished') where.push("f.status = 'finished'");
+  if (q) { where.push('(f.home_team LIKE ? OR f.away_team LIKE ?)'); params.push(`%${q}%`, `%${q}%`); }
+  const order = scope === 'finished' ? 'f.kickoff_at DESC' : scope === 'all'
+    ? "CASE f.status WHEN 'live' THEN 0 WHEN 'scheduled' THEN 1 ELSE 2 END, CASE WHEN f.status = 'finished' THEN -strftime('%s', f.kickoff_at) ELSE strftime('%s', f.kickoff_at) END"
+    : 'f.kickoff_at ASC';
+  const rows = db.prepare(`SELECT f.*, l.name AS league_name, c.name AS channel_name FROM fixtures f
+                           LEFT JOIN leagues l ON l.id = f.league_id LEFT JOIN channels c ON c.id = f.channel_id
+                           ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY ${order} LIMIT 300`).all(...params);
+  res.json(rows);
+});
+
+/* ---------- Notifications (shown in the app's inbox) ---------- */
+function audienceCount(audience, userId) {
+  const now = new Date().toISOString();
+  const total = db.prepare('SELECT COUNT(*) n FROM users').get().n;
+  const active = db.prepare('SELECT COUNT(DISTINCT user_id) n FROM subscriptions WHERE expires_at > ?').get(now).n;
+  if (audience === 'subscribed') return active;
+  if (audience === 'free') return total - active;
+  if (audience === 'user') return userId ? 1 : 0;
+  return total;
+}
+
+r.get('/notifications', (_req, res) => {
+  const rows = db.prepare(`SELECT n.*, c.name AS channel_name, u.name AS user_name, u.phone AS user_phone FROM notifications n
+                           LEFT JOIN channels c ON c.id = n.channel_id LEFT JOIN users u ON u.id = n.user_id
+                           ORDER BY n.id DESC LIMIT 200`).all();
+  res.json(rows.map((n) => ({ ...n, recipients: audienceCount(n.audience, n.user_id) })));
+});
+
+r.post('/notifications', (req, res) => {
+  const title = String(req.body?.title || '').trim().slice(0, 80);
+  const body = String(req.body?.body || '').trim().slice(0, 500);
+  const audience = String(req.body?.audience || 'all');
+  const userId = req.body?.user_id ? Number(req.body.user_id) : null;
+  const channelId = req.body?.channel_id ? Number(req.body.channel_id) : null;
+  if (!title || !body) return res.status(400).json({ error: 'Weka kichwa na ujumbe' });
+  if (!['all', 'subscribed', 'free', 'user'].includes(audience)) return res.status(400).json({ error: 'invalid audience' });
+  if (audience === 'user' && !db.prepare('SELECT 1 FROM users WHERE id = ?').get(userId)) return res.status(400).json({ error: 'Mtumiaji hajapatikana' });
+  const info = db.prepare('INSERT INTO notifications (title, body, audience, user_id, channel_id) VALUES (?,?,?,?,?)')
+    .run(title, body, audience, audience === 'user' ? userId : null, channelId);
+  res.status(201).json({ id: info.lastInsertRowid, recipients: audienceCount(audience, userId) });
+});
+
+r.delete('/notifications/:id', (req, res) => {
+  const info = db.prepare('DELETE FROM notifications WHERE id = ?').run(req.params.id);
+  info.changes ? res.json({ ok: true }) : res.status(404).json({ error: 'not found' });
+});
+
+/* ---------- Danger zone: bulk delete ---------- */
+const CLEAR = {
+  finished_matches: () => db.prepare("DELETE FROM fixtures WHERE status = 'finished'").run().changes,
+  all_matches: () => db.prepare('DELETE FROM fixtures').run().changes,
+  notifications: () => db.prepare('DELETE FROM notifications').run().changes,
+  banners: () => db.prepare('DELETE FROM banners').run().changes,
+  channels: () => db.prepare('DELETE FROM channels').run().changes,
+  payments_failed: () => db.prepare("DELETE FROM payments WHERE status = 'failed' AND id NOT IN (SELECT payment_id FROM subscriptions WHERE payment_id IS NOT NULL)").run().changes,
+  users_without_plan: () => db.prepare(`DELETE FROM users WHERE id NOT IN (SELECT user_id FROM subscriptions WHERE expires_at > ?)`)
+    .run(new Date().toISOString()).changes,
+};
+
+r.post('/danger/clear', (req, res) => {
+  const fn = CLEAR[String(req.body?.target || '')];
+  if (!fn) return res.status(400).json({ error: 'unknown target' });
+  if (req.body?.confirm !== 'DELETE') return res.status(400).json({ error: 'confirmation required' });
+  res.json({ ok: true, deleted: db.transaction(fn)() });
+});
+
+module.exports = r;

@@ -1,0 +1,198 @@
+import 'dart:math';
+
+import 'package:flutter/foundation.dart' hide Category;
+import 'package:shared_preferences/shared_preferences.dart';
+
+import '../core/api.dart';
+import '../models/models.dart';
+
+enum PlayerMode { internal, external }
+
+/// Single source of truth for session, catalogue and subscription state.
+class AppState extends ChangeNotifier {
+  AppState(this.api);
+
+  final Api api;
+  late SharedPreferences _prefs;
+
+  // Session
+  AppUser? user;
+  Subscription? subscription;
+  bool get isSubscribed => subscription?.isActive ?? false;
+
+  // Catalogue
+  RemoteConfig config = RemoteConfig(const {});
+  List<BannerItem> banners = [];
+  List<Channel> featured = [];
+  List<Channel> channels = [];
+  List<Category> categories = [];
+  List<Plan> plans = [];
+
+  bool loading = true;
+  String? error;
+
+  // Preferences
+  PlayerMode playerMode = PlayerMode.internal;
+  String? preferredQuality;
+
+  // Navigation (bottom tabs) - lets any screen jump to a tab, e.g. paywall -> Malipo.
+  final ValueNotifier<int> tab = ValueNotifier(0);
+  String? pendingPlanId;
+  void goToTab(int i) => tab.value = i;
+  void goToPayments({String? planId}) {
+    pendingPlanId = planId;
+    tab.value = 3;
+  }
+
+  Channel? channelById(int? id) {
+    if (id == null) return null;
+    for (final c in channels) {
+      if (c.id == id) return c;
+    }
+    return null;
+  }
+
+  Future<void> bootstrap() async {
+    _prefs = await SharedPreferences.getInstance();
+    playerMode = _prefs.getString('playerMode') == 'external' ? PlayerMode.external : PlayerMode.internal;
+    preferredQuality = _prefs.getString('quality');
+    api.token = _prefs.getString('token');
+    await refreshAll();
+  }
+
+  /// Reloads everything (used by splash, "Refresh App" and pull-to-refresh).
+  Future<void> refreshAll() async {
+    loading = true;
+    error = null;
+    notifyListeners();
+    try {
+      await _ensureSession();
+      await Future.wait([loadHome(), loadMe(), _loadConfig(), _loadCategories(), _loadPlans()]);
+    } on ApiException catch (e) {
+      error = e.message;
+    } catch (e) {
+      error = 'Hitilafu imetokea. Jaribu tena.';
+      if (kDebugMode) debugPrint('refreshAll: $e');
+    } finally {
+      loading = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> _ensureSession() async {
+    if (api.token != null) return;
+    var deviceId = _prefs.getString('deviceId');
+    if (deviceId == null) {
+      final r = Random.secure();
+      deviceId = List.generate(32, (_) => r.nextInt(16).toRadixString(16)).join();
+      await _prefs.setString('deviceId', deviceId);
+    }
+    final res = await api.post('/auth/device', {'deviceId': deviceId}) as Map<String, dynamic>;
+    api.token = res['token'] as String;
+    await _prefs.setString('token', api.token!);
+  }
+
+  Future<void> loadMe() async {
+    try {
+      final res = await api.get('/me') as Map<String, dynamic>;
+      user = AppUser.fromJson(res['user'] as Map<String, dynamic>);
+      final sub = res['subscription'];
+      subscription = sub == null ? null : Subscription.fromJson(sub as Map<String, dynamic>);
+      notifyListeners();
+    } on ApiException catch (e) {
+      if (e.status == 401) {
+        // Token invalid (e.g. server DB reset) -> start a new session.
+        api.token = null;
+        await _prefs.remove('token');
+        await _ensureSession();
+        return loadMe();
+      }
+      rethrow;
+    }
+  }
+
+  Future<void> loadHome() async {
+    final res = await api.get('/home') as Map<String, dynamic>;
+    banners = (res['banners'] as List).map((e) => BannerItem.fromJson(e as Map<String, dynamic>)).toList();
+    featured = (res['featured'] as List).map((e) => Channel.fromJson(e as Map<String, dynamic>)).toList();
+    channels = (res['channels'] as List).map((e) => Channel.fromJson(e as Map<String, dynamic>)).toList();
+    notifyListeners();
+  }
+
+  Future<void> _loadConfig() async {
+    config = RemoteConfig(Map<String, dynamic>.from(await api.get('/config') as Map));
+  }
+
+  Future<void> _loadCategories() async {
+    categories = (await api.get('/categories') as List).map((e) => Category.fromJson(e as Map<String, dynamic>)).toList();
+  }
+
+  Future<void> _loadPlans() async {
+    plans = (await api.get('/plans') as List).map((e) => Plan.fromJson(e as Map<String, dynamic>)).toList();
+  }
+
+  Future<List<Channel>> searchChannels({String? category, String? q}) async {
+    final res = await api.get('/channels', query: {
+      if (category != null) 'category': category,
+      if (q != null && q.trim().isNotEmpty) 'q': q.trim(),
+    }) as List;
+    return res.map((e) => Channel.fromJson(e as Map<String, dynamic>)).toList();
+  }
+
+  Future<List<StreamSource>> streamsFor(int channelId) async {
+    final res = await api.get('/channels/$channelId/stream') as Map<String, dynamic>;
+    return (res['streams'] as List).map((e) => StreamSource.fromJson(e as Map<String, dynamic>)).toList();
+  }
+
+  Future<Fixture?> liveMatch(int channelId) async {
+    final res = await api.get('/channels/$channelId/live-match');
+    return res == null ? null : Fixture.fromJson(res as Map<String, dynamic>);
+  }
+
+  Future<(String today, List<FixtureDay> days)> fixtureDays() async {
+    final res = await api.get('/fixtures/days', query: {'count': '5'}) as Map<String, dynamic>;
+    final days = (res['days'] as List).map((e) => FixtureDay(e['date'] as String, e['matches'] as int)).toList();
+    return (res['today'] as String, days);
+  }
+
+  Future<List<FixtureGroup>> fixtures(String date) async {
+    final res = await api.get('/fixtures', query: {'date': date}) as Map<String, dynamic>;
+    return (res['groups'] as List).map((e) => FixtureGroup.fromJson(e as Map<String, dynamic>)).toList();
+  }
+
+  Future<(League, List<Fixture>)> leagueFixtures(String leagueId) async {
+    final res = await api.get('/leagues/$leagueId/fixtures') as Map<String, dynamic>;
+    return (
+      League.fromJson(res['league'] as Map<String, dynamic>),
+      (res['fixtures'] as List).map((e) => Fixture.fromJson(e as Map<String, dynamic>)).toList(),
+    );
+  }
+
+  Future<Payment> startPayment({required String planId, required String network, required String phone, required String name}) async {
+    final res = await api.post('/payments', {'planId': planId, 'network': network, 'phone': phone, 'name': name});
+    return Payment.fromJson(res as Map<String, dynamic>);
+  }
+
+  Future<Payment> paymentStatus(String reference) async =>
+      Payment.fromJson(await api.get('/payments/$reference') as Map<String, dynamic>);
+
+  Future<List<Payment>> paymentHistory() async =>
+      (await api.get('/payments') as List).map((e) => Payment.fromJson(e as Map<String, dynamic>)).toList();
+
+  Future<void> updateProfile({String? name, String? phone}) async {
+    final res = await api.patch('/me', {if (name != null) 'name': name, if (phone != null) 'phone': phone}) as Map<String, dynamic>;
+    user = AppUser.fromJson(res['user'] as Map<String, dynamic>);
+    notifyListeners();
+  }
+
+  Future<void> setPlayerMode(PlayerMode m) async {
+    playerMode = m;
+    await _prefs.setString('playerMode', m.name);
+    notifyListeners();
+  }
+
+  Future<void> setPreferredQuality(String q) async {
+    preferredQuality = q;
+    await _prefs.setString('quality', q);
+  }
+}

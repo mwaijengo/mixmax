@@ -1,0 +1,148 @@
+const fs = require('fs');
+const path = require('path');
+const Database = require('better-sqlite3');
+const config = require('./config');
+
+fs.mkdirSync(path.dirname(path.resolve(config.dbPath)), { recursive: true });
+
+const db = new Database(config.dbPath);
+db.pragma('journal_mode = WAL');
+db.pragma('foreign_keys = ON');
+
+db.exec(`
+CREATE TABLE IF NOT EXISTS users (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  device_id TEXT UNIQUE NOT NULL,
+  name TEXT,
+  phone TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS categories (
+  id TEXT PRIMARY KEY,           -- e.g. tanzania, sports
+  name TEXT NOT NULL,
+  sort INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS channels (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  slug TEXT UNIQUE NOT NULL,
+  name TEXT NOT NULL,
+  logo_url TEXT,
+  category_id TEXT REFERENCES categories(id) ON DELETE SET NULL,
+  is_featured INTEGER NOT NULL DEFAULT 0,
+  is_free INTEGER NOT NULL DEFAULT 0,
+  is_active INTEGER NOT NULL DEFAULT 1,
+  is_live INTEGER NOT NULL DEFAULT 1,
+  streams TEXT NOT NULL DEFAULT '[]', -- JSON [{label,url}]
+  sort INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS banners (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  title TEXT NOT NULL,
+  subtitle TEXT,
+  image_url TEXT,
+  cta_label TEXT DEFAULT 'Tazama Sasa',
+  channel_id INTEGER REFERENCES channels(id) ON DELETE SET NULL,
+  sort INTEGER NOT NULL DEFAULT 0,
+  is_active INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS leagues (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  country TEXT,
+  logo_url TEXT,
+  sort INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS fixtures (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  league_id TEXT NOT NULL REFERENCES leagues(id) ON DELETE CASCADE,
+  home_team TEXT NOT NULL,
+  home_short TEXT,
+  home_logo TEXT,
+  away_team TEXT NOT NULL,
+  away_short TEXT,
+  away_logo TEXT,
+  kickoff_at TEXT NOT NULL,      -- ISO-8601 UTC
+  channel_id INTEGER REFERENCES channels(id) ON DELETE SET NULL,
+  status TEXT NOT NULL DEFAULT 'scheduled', -- scheduled | live | finished
+  home_score INTEGER,
+  away_score INTEGER,
+  minute TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_fixtures_kickoff ON fixtures(kickoff_at);
+
+CREATE TABLE IF NOT EXISTS plans (
+  id TEXT PRIMARY KEY,           -- week1, month1 ...
+  name TEXT NOT NULL,
+  price INTEGER NOT NULL,        -- TZS
+  duration_days INTEGER NOT NULL,
+  is_popular INTEGER NOT NULL DEFAULT 0,
+  is_active INTEGER NOT NULL DEFAULT 1,
+  sort INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS payments (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  reference TEXT UNIQUE NOT NULL,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  plan_id TEXT NOT NULL REFERENCES plans(id),
+  amount INTEGER NOT NULL,
+  network TEXT NOT NULL,         -- mpesa | airtel | tigo | halopesa
+  phone TEXT NOT NULL,
+  payer_name TEXT,
+  status TEXT NOT NULL DEFAULT 'pending', -- pending | success | failed
+  provider TEXT NOT NULL,
+  provider_ref TEXT,
+  message TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS subscriptions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  plan_id TEXT NOT NULL REFERENCES plans(id),
+  payment_id INTEGER REFERENCES payments(id),
+  starts_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_subs_user ON subscriptions(user_id, expires_at);
+
+CREATE TABLE IF NOT EXISTS app_config (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+`);
+
+db.exec(`
+CREATE TABLE IF NOT EXISTS notifications (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  title TEXT NOT NULL,
+  body TEXT NOT NULL,
+  audience TEXT NOT NULL DEFAULT 'all',   -- all | subscribed | free | user
+  user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+  channel_id INTEGER REFERENCES channels(id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- Synced matches an admin deleted: the sports sync must not bring them back.
+CREATE TABLE IF NOT EXISTS hidden_fixtures (ext_id TEXT PRIMARY KEY);
+`);
+
+/* ---------- Lightweight migrations (idempotent) ---------- */
+function addColumn(table, column, ddl) {
+  const cols = db.prepare(`PRAGMA table_info(${table})`).all();
+  if (!cols.some((c) => c.name === column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${ddl}`);
+}
+addColumn('fixtures', 'ext_id', 'TEXT');                       // id at the sports data provider
+addColumn('fixtures', 'source', "TEXT NOT NULL DEFAULT 'manual'"); // manual | demo | sportsdb
+addColumn('leagues', 'ext_id', 'TEXT');
+db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_fixtures_ext ON fixtures(ext_id)');
+
+module.exports = db;

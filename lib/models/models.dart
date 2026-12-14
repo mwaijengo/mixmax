@@ -1,0 +1,243 @@
+DateTime? _date(dynamic v) => v == null ? null : DateTime.tryParse(v.toString());
+
+class Channel {
+  final int id;
+  final String slug;
+  final String name;
+  final String? logoUrl;
+  final String? category;
+  final bool isFeatured;
+  final bool isFree;
+  final bool isLive;
+  final List<String> qualities;
+
+  Channel({
+    required this.id,
+    required this.slug,
+    required this.name,
+    this.logoUrl,
+    this.category,
+    this.isFeatured = false,
+    this.isFree = false,
+    this.isLive = true,
+    this.qualities = const [],
+  });
+
+  factory Channel.fromJson(Map<String, dynamic> j) => Channel(
+        id: j['id'] as int,
+        slug: j['slug'] as String,
+        name: j['name'] as String,
+        logoUrl: j['logoUrl'] as String?,
+        category: j['category'] as String?,
+        isFeatured: j['isFeatured'] == true,
+        isFree: j['isFree'] == true,
+        isLive: j['isLive'] != false,
+        qualities: ((j['qualities'] as List?) ?? const []).map((e) => e.toString()).toList(),
+      );
+}
+
+class StreamSource {
+  final String label;
+  final String url;
+  StreamSource(this.label, this.url);
+  factory StreamSource.fromJson(Map<String, dynamic> j) => StreamSource(j['label'].toString(), j['url'].toString());
+}
+
+class Category {
+  final String id;
+  final String name;
+  Category(this.id, this.name);
+  factory Category.fromJson(Map<String, dynamic> j) => Category(j['id'].toString(), j['name'].toString());
+}
+
+class BannerItem {
+  final int id;
+  final String title;
+  final String? subtitle;
+  final String? imageUrl;
+  final String ctaLabel;
+  final int? channelId;
+  BannerItem({required this.id, required this.title, this.subtitle, this.imageUrl, required this.ctaLabel, this.channelId});
+  factory BannerItem.fromJson(Map<String, dynamic> j) => BannerItem(
+        id: j['id'] as int,
+        title: j['title'] as String,
+        subtitle: j['subtitle'] as String?,
+        imageUrl: j['imageUrl'] as String?,
+        ctaLabel: (j['ctaLabel'] as String?) ?? 'Tazama Sasa',
+        channelId: j['channelId'] as int?,
+      );
+}
+
+class League {
+  final String id;
+  final String name;
+  final String? country;
+  final String? logoUrl;
+  League({required this.id, required this.name, this.country, this.logoUrl});
+  factory League.fromJson(Map<String, dynamic> j) =>
+      League(id: j['id'] as String, name: j['name'] as String, country: j['country'] as String?, logoUrl: j['logoUrl'] as String?);
+}
+
+class Team {
+  final String name;
+  final String? short;
+  final String? logoUrl;
+  Team(this.name, this.short, this.logoUrl);
+  factory Team.fromJson(Map<String, dynamic> j) => Team(j['name'] as String, j['short'] as String?, j['logoUrl'] as String?);
+  String get code => (short != null && short!.isNotEmpty) ? short! : name.substring(0, name.length < 3 ? name.length : 3).toUpperCase();
+}
+
+class Fixture {
+  final int id;
+  final String leagueId;
+  final Team home;
+  final Team away;
+  final DateTime kickoffAt;
+  final int? channelId;
+  final String status; // scheduled | live | finished
+  final int? homeScore;
+  final int? awayScore;
+  final String? minute;
+  final League? league;
+
+  Fixture({
+    required this.id,
+    required this.leagueId,
+    required this.home,
+    required this.away,
+    required this.kickoffAt,
+    this.channelId,
+    required this.status,
+    this.homeScore,
+    this.awayScore,
+    this.minute,
+    this.league,
+  });
+
+  bool get isLive => status == 'live';
+  bool get isFinished => status == 'finished';
+
+  factory Fixture.fromJson(Map<String, dynamic> j) => Fixture(
+        id: j['id'] as int,
+        leagueId: j['leagueId'] as String,
+        home: Team.fromJson(j['home'] as Map<String, dynamic>),
+        away: Team.fromJson(j['away'] as Map<String, dynamic>),
+        kickoffAt: DateTime.parse(j['kickoffAt'] as String),
+        channelId: j['channelId'] as int?,
+        status: (j['status'] as String?) ?? 'scheduled',
+        homeScore: j['homeScore'] as int?,
+        awayScore: j['awayScore'] as int?,
+        minute: j['minute'] as String?,
+        league: j['league'] is Map ? League.fromJson(j['league'] as Map<String, dynamic>) : null,
+      );
+}
+
+class FixtureGroup {
+  final League league;
+  final List<Fixture> fixtures;
+  FixtureGroup(this.league, this.fixtures);
+  factory FixtureGroup.fromJson(Map<String, dynamic> j) => FixtureGroup(
+        League.fromJson(j['league'] as Map<String, dynamic>),
+        (j['fixtures'] as List).map((e) => Fixture.fromJson(e as Map<String, dynamic>)).toList(),
+      );
+}
+
+class FixtureDay {
+  final String date; // YYYY-MM-DD
+  final int matches;
+  FixtureDay(this.date, this.matches);
+}
+
+class Plan {
+  final String id;
+  final String name;
+  final int price;
+  final int durationDays;
+  final bool isPopular;
+  Plan({required this.id, required this.name, required this.price, required this.durationDays, this.isPopular = false});
+  factory Plan.fromJson(Map<String, dynamic> j) => Plan(
+        id: j['id'] as String,
+        name: j['name'] as String,
+        price: j['price'] as int,
+        durationDays: j['durationDays'] as int,
+        isPopular: j['isPopular'] == true,
+      );
+}
+
+class Subscription {
+  final String planId;
+  final String planName;
+  final int price;
+  final DateTime startsAt;
+  final DateTime expiresAt;
+  final int daysLeft;
+  Subscription({required this.planId, required this.planName, required this.price, required this.startsAt, required this.expiresAt, required this.daysLeft});
+  factory Subscription.fromJson(Map<String, dynamic> j) => Subscription(
+        planId: j['planId'] as String,
+        planName: j['planName'] as String,
+        price: j['price'] as int,
+        startsAt: _date(j['startsAt'])!,
+        expiresAt: _date(j['expiresAt'])!,
+        daysLeft: (j['daysLeft'] as int?) ?? 0,
+      );
+  bool get isActive => expiresAt.isAfter(DateTime.now());
+}
+
+class AppUser {
+  final int id;
+  final String? name;
+  final String? phone;
+  AppUser({required this.id, this.name, this.phone});
+  factory AppUser.fromJson(Map<String, dynamic> j) => AppUser(id: j['id'] as int, name: j['name'] as String?, phone: j['phone'] as String?);
+
+  /// 255754123456 -> 0754123456 for display/editing.
+  String get localPhone {
+    final p = phone ?? '';
+    return p.startsWith('255') && p.length == 12 ? '0${p.substring(3)}' : p;
+  }
+}
+
+class Payment {
+  final String reference;
+  final String planId;
+  final int amount;
+  final String network;
+  final String phone;
+  final String status; // pending | success | failed
+  final String? message;
+  final DateTime? createdAt;
+  Payment({required this.reference, required this.planId, required this.amount, required this.network, required this.phone, required this.status, this.message, this.createdAt});
+  factory Payment.fromJson(Map<String, dynamic> j) => Payment(
+        reference: j['reference'] as String,
+        planId: j['planId'] as String,
+        amount: j['amount'] as int,
+        network: j['network'] as String,
+        phone: j['phone'] as String,
+        status: j['status'] as String,
+        message: j['message'] as String?,
+        // SQLite datetime('now') is UTC without a zone marker.
+        createdAt: j['createdAt'] == null ? null : DateTime.tryParse('${j['createdAt'].toString().replaceFirst(' ', 'T')}Z'),
+      );
+  bool get isPending => status == 'pending';
+  bool get isSuccess => status == 'success';
+}
+
+/// Remote app config (support contacts, versions, texts).
+class RemoteConfig {
+  final Map<String, dynamic> raw;
+  RemoteConfig(this.raw);
+  String s(String key, [String fallback = '']) => raw[key]?.toString() ?? fallback;
+
+  String get whatsapp => s('whatsappNumber');
+  String get supportPhone => s('supportPhone');
+  String get supportSms => s('supportSms', supportPhone);
+  String get latestVersion => s('latestVersion', '0.0.0');
+  String get minVersion => s('minVersion', '0.0.0');
+  String get updateUrl => s('updateUrl');
+  String get updateNotes => s('updateNotes');
+  String get moreChannelsTitle => s('moreChannelsTitle', 'Zaidi ya Vituo 100+');
+  String get moreChannelsSubtitle => s('moreChannelsSubtitle', 'Burudani zaidi, katika MixMax');
+  String get aboutText => s('aboutText');
+  String get termsUrl => s('termsUrl');
+  String get privacyUrl => s('privacyUrl');
+}

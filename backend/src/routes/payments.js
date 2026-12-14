@@ -1,0 +1,99 @@
+const express = require('express');
+const crypto = require('crypto');
+const { rateLimit } = require('express-rate-limit');
+const db = require('../db');
+const config = require('../config');
+const S = require('../services/serializers');
+const { requireUser } = require('../middleware/auth');
+const { getProvider, NETWORKS, normalizePhone } = require('../payments');
+const { grantPlan } = require('../services/subscription');
+
+const r = express.Router();
+
+/** Applies a final provider result exactly once (idempotent). */
+const settle = db.transaction(({ reference, success, providerRef, message }) => {
+  const p = db.prepare('SELECT * FROM payments WHERE reference = ?').get(reference);
+  if (!p || p.status !== 'pending') return p;
+  db.prepare(`UPDATE payments SET status = ?, provider_ref = COALESCE(?, provider_ref), message = ?,
+              updated_at = datetime('now') WHERE id = ?`)
+    .run(success ? 'success' : 'failed', providerRef || null, message || null, p.id);
+  if (success) grantPlan(p.user_id, p.plan_id, p.id);
+  return db.prepare('SELECT * FROM payments WHERE id = ?').get(p.id);
+});
+
+const initiateLimiter = rateLimit({ windowMs: 60_000, limit: 5, standardHeaders: true, legacyHeaders: false });
+
+r.post('/', requireUser, initiateLimiter, async (req, res) => {
+  const { planId, network, phone, name } = req.body || {};
+  const plan = db.prepare('SELECT * FROM plans WHERE id = ? AND is_active = 1').get(planId);
+  if (!plan) return res.status(400).json({ error: 'Chagua kifurushi' });
+  if (!NETWORKS.includes(network)) return res.status(400).json({ error: 'Chagua mtandao wa malipo' });
+  const msisdn = normalizePhone(phone);
+  if (!msisdn) return res.status(400).json({ error: 'Namba ya simu si sahihi' });
+  const payerName = String(name || '').trim().slice(0, 80);
+  if (!payerName) return res.status(400).json({ error: 'Andika jina lako' });
+
+  const provider = getProvider();
+  const reference = 'MX' + Date.now().toString(36).toUpperCase() + crypto.randomBytes(3).toString('hex').toUpperCase();
+  const info = db.prepare(`INSERT INTO payments (reference, user_id, plan_id, amount, network, phone, payer_name, provider)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+    .run(reference, req.user.id, plan.id, plan.price, network, msisdn, payerName, provider.name);
+
+  // Remember name/phone for next time.
+  db.prepare('UPDATE users SET name = ?, phone = COALESCE(phone, ?) WHERE id = ?').run(payerName, msisdn, req.user.id);
+
+  try {
+    const result = await provider.initiate(
+      { reference, amount: plan.price, phone: msisdn, network, payerName },
+      { onResult: (r) => settle(r) },
+    );
+    db.prepare('UPDATE payments SET provider_ref = ?, message = ? WHERE id = ?')
+      .run(result.providerRef || null, result.message || null, info.lastInsertRowid);
+  } catch (e) {
+    db.prepare(`UPDATE payments SET status = 'failed', message = ?, updated_at = datetime('now') WHERE id = ?`)
+      .run(String(e.message).slice(0, 200), info.lastInsertRowid);
+    console.error('[payments] initiate failed', reference, e.message);
+    return res.status(502).json({ error: 'Imeshindikana kuanzisha malipo. Jaribu tena.' });
+  }
+  res.status(201).json(S.payment(db.prepare('SELECT * FROM payments WHERE id = ?').get(info.lastInsertRowid)));
+});
+
+r.get('/', requireUser, (req, res) => {
+  const rows = db.prepare('SELECT * FROM payments WHERE user_id = ? ORDER BY id DESC LIMIT 50').all(req.user.id);
+  res.json(rows.map(S.payment));
+});
+
+r.get('/:reference', requireUser, (req, res) => {
+  const row = db.prepare('SELECT * FROM payments WHERE reference = ? AND user_id = ?').get(req.params.reference, req.user.id);
+  if (!row) return res.status(404).json({ error: 'not found' });
+  // Pending payments older than 10 minutes are considered abandoned.
+  if (row.status === 'pending' && Date.now() - new Date(row.created_at + 'Z').getTime() > 10 * 60_000) {
+    settle({ reference: row.reference, success: false, message: 'Muda wa malipo umeisha' });
+    return res.json(S.payment(db.prepare('SELECT * FROM payments WHERE id = ?').get(row.id)));
+  }
+  res.json(S.payment(row));
+});
+
+/** Provider webhook. Protected by a shared secret in the query string. */
+r.post('/callback/:provider', (req, res) => {
+  const secret = config.payments.callbackSecret;
+  if (secret) {
+    const given = Buffer.from(String(req.query.secret || ''));
+    const want = Buffer.from(secret);
+    if (given.length !== want.length || !crypto.timingSafeEqual(given, want)) {
+      return res.status(401).json({ error: 'unauthorized' });
+    }
+  } else if (config.isProd) {
+    return res.status(500).json({ error: 'PAYMENT_CALLBACK_SECRET not set' });
+  }
+  const provider = getProvider();
+  if (provider.name !== req.params.provider) return res.status(404).json({ error: 'unknown provider' });
+  const result = provider.parseCallback(req);
+  if (!result) return res.status(400).json({ error: 'bad payload' });
+  const p = settle(result);
+  if (!p) return res.status(404).json({ error: 'unknown reference' });
+  res.json({ ok: true });
+});
+
+module.exports = r;
+module.exports.settle = settle;
