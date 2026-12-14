@@ -39,7 +39,7 @@ class AdminApi {
     } on TimeoutException {
       throw ApiError(0, 'The server took too long to respond. Is the backend running on port 4000?');
     } catch (_) {
-      throw ApiError(0, 'Cannot reach $baseUrl. Start the backend (cd backend && npm run dev), then try again.');
+      throw ApiError(0, 'Cannot reach the server. Check your internet connection and try again.');
     }
 
     dynamic data;

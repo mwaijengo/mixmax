@@ -45,27 +45,6 @@ class _LoginScreenState extends State<LoginScreen> {
     }
   }
 
-  Future<void> _server() async {
-    final s = context.read<Session>();
-    final c = TextEditingController(text: s.baseUrl);
-    final url = await showDialog<String>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: C.surface,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-        title: const Text('Server address', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w600)),
-        content: TextField(controller: c, autofocus: true, decoration: const InputDecoration(hintText: 'http://192.168.1.20:4000/api')),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel', style: TextStyle(color: C.dim))),
-          TextButton(onPressed: () => Navigator.pop(ctx, ''), child: const Text('Reset')),
-          FilledButton(onPressed: () => Navigator.pop(ctx, c.text), child: const Text('Save')),
-        ],
-      ),
-    );
-    c.dispose();
-    if (url != null) await s.setBaseUrl(url);
-  }
-
   @override
   Widget build(BuildContext context) {
     const ink = Color(0xFF111111);
@@ -73,14 +52,6 @@ class _LoginScreenState extends State<LoginScreen> {
       backgroundColor: C.accent, // the only colour on this screen
       body: SafeArea(
         child: Stack(children: [
-          Align(
-            alignment: Alignment.topRight,
-            child: IconButton(
-              tooltip: 'Server address',
-              onPressed: _server,
-              icon: const Icon(Icons.settings_ethernet_rounded, color: Colors.white),
-            ),
-          ),
           Center(
             child: SingleChildScrollView(
               padding: const EdgeInsets.all(28),
@@ -141,18 +112,6 @@ class _LoginScreenState extends State<LoginScreen> {
                             padding: const EdgeInsets.only(top: 16),
                             child: Text(_error!, textAlign: TextAlign.center, style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w600)),
                           ),
-                  ),
-                  const SizedBox(height: 28),
-                  Text(
-                    context.watch<Session>().baseUrl,
-                    textAlign: TextAlign.center,
-                    style: TextStyle(color: Colors.white.withAlpha(180), fontSize: 12.5),
-                  ),
-                  const SizedBox(height: 4),
-                  Text(
-                    'Tap the ethernet icon if this is wrong',
-                    textAlign: TextAlign.center,
-                    style: TextStyle(color: Colors.white.withAlpha(140), fontSize: 11.5),
                   ),
                 ]),
               ),
