@@ -55,12 +55,30 @@ class ChannelsPage extends StatelessWidget {
         FilterSpec('Featured', (r) => _on(r['is_featured'])),
         FilterSpec('Hidden', (r) => !_on(r['is_active'])),
       ],
-      createDefaults: const {'is_active': true, 'is_live': true},
+      createDefaults: const {'is_active': true, 'is_live': true, 'thumb_style': 'text'},
       fields: (api) async {
         final cats = await api.list('/categories');
         return [
           const F('name', 'Channel name', FT.text, required: true, hint: 'e.g. Wasafi TV'),
-          const F('logo_url', 'Logo URL', FT.text, hint: 'https://…/logo.png', help: 'Leave empty to show the name as a styled wordmark.'),
+          const F(
+            'thumb_style',
+            'Thumbnail style',
+            FT.select,
+            required: true,
+            options: [
+              Opt('text', 'Text wordmark'),
+              Opt('url', 'Image URL'),
+              Opt('emoji', 'Emoji'),
+            ],
+            help: 'What users see on the channel card.',
+          ),
+          const F(
+            'logo_url',
+            'Thumbnail value',
+            FT.text,
+            hint: 'https://…/logo.png  or  📺',
+            help: 'Image URL when style is Image URL. One emoji when style is Emoji. Ignored for Text wordmark.',
+          ),
           F('category_id', 'Category', FT.select, options: [const Opt(null, 'No category'), for (final c in cats) Opt(c['id'], c['name'].toString())]),
           const F('streams', 'Streams', FT.streams, help: 'Add one or more HLS (.m3u8) links, e.g. HD and SD.'),
           const F('is_free', 'Free for everyone', FT.toggle, help: 'Plays without a subscription and shows a BURE tag.'),
@@ -79,6 +97,17 @@ class ChannelsPage extends StatelessWidget {
             d.remove('slug');
           }
         }
+        final style = (d['thumb_style'] ?? 'text').toString();
+        d['thumb_style'] = style;
+        final val = d['logo_url']?.toString().trim();
+        if (style == 'text') {
+          d['logo_url'] = null;
+        } else if (val == null || val.isEmpty) {
+          d['logo_url'] = null;
+          if (style == 'url' || style == 'emoji') d['thumb_style'] = 'text';
+        } else {
+          d['logo_url'] = val;
+        }
         return d;
       },
       rowBuilder: (ctx, r, _) {
@@ -86,10 +115,11 @@ class ChannelsPage extends StatelessWidget {
         try {
           n = (jsonDecode(r['streams']?.toString() ?? '[]') as List).length;
         } catch (_) {}
+        final style = (r['thumb_style'] ?? 'text').toString();
         return _row(
-          leading: NetThumb(url: r['logo_url'] as String?, fallback: r['name'].toString(), size: 46),
+          leading: _channelThumb(r, size: 46),
           title: r['name'].toString(),
-          subtitle: '${r['category_id'] ?? 'no category'} · $n stream${n == 1 ? '' : 's'}',
+          subtitle: '${r['category_id'] ?? 'no category'} · $n stream${n == 1 ? '' : 's'} · $style',
           pills: [
             if (_on(r['is_free'])) const Pill('FREE', color: C.ok),
             if (_on(r['is_featured'])) const Pill('FEATURED', color: C.accent),
@@ -100,6 +130,18 @@ class ChannelsPage extends StatelessWidget {
       },
     );
   }
+}
+
+Widget _channelThumb(Map<String, dynamic> r, {double size = 46}) {
+  final style = (r['thumb_style'] ?? 'text').toString();
+  final val = (r['logo_url'] as String?)?.trim();
+  if (style == 'emoji' && val != null && val.isNotEmpty) {
+    return SizedBox(width: size, height: size, child: Center(child: Text(val, style: TextStyle(fontSize: size * 0.7))));
+  }
+  if (style == 'url' && val != null && val.isNotEmpty) {
+    return NetThumb(url: val, fallback: r['name'].toString(), size: size);
+  }
+  return Avatar(r['name'].toString(), size: size, icon: Icons.text_fields_rounded);
 }
 
 class CategoriesPage extends StatelessWidget {

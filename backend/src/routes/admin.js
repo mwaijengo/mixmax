@@ -47,7 +47,7 @@ r.delete('/fixtures/:id', (req, res) => {
 // table -> allowed columns (API uses snake_case column names directly)
 const TABLES = {
   categories: { pk: 'id', cols: ['id', 'name', 'sort'] },
-  channels: { pk: 'id', cols: ['slug', 'name', 'logo_url', 'category_id', 'is_featured', 'is_free', 'is_active', 'is_live', 'streams', 'sort'] },
+  channels: { pk: 'id', cols: ['slug', 'name', 'thumb_style', 'logo_url', 'category_id', 'is_featured', 'is_free', 'is_active', 'is_live', 'streams', 'sort'] },
   banners: { pk: 'id', cols: ['title', 'subtitle', 'image_url', 'cta_label', 'channel_id', 'sort', 'is_active'] },
   leagues: { pk: 'id', cols: ['id', 'name', 'country', 'logo_url', 'sort'] },
   fixtures: { pk: 'id', cols: ['league_id', 'home_team', 'home_short', 'home_logo', 'away_team', 'away_short', 'away_logo', 'kickoff_at', 'channel_id', 'status', 'home_score', 'away_score', 'minute'] },

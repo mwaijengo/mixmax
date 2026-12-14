@@ -143,6 +143,9 @@ function addColumn(table, column, ddl) {
 addColumn('fixtures', 'ext_id', 'TEXT');                       // id at the sports data provider
 addColumn('fixtures', 'source', "TEXT NOT NULL DEFAULT 'manual'"); // manual | demo | sportsdb
 addColumn('leagues', 'ext_id', 'TEXT');
+addColumn('channels', 'thumb_style', "TEXT NOT NULL DEFAULT 'text'"); // text | url | emoji
 db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_fixtures_ext ON fixtures(ext_id)');
+// Existing channels that already have a logo URL should keep showing the image.
+db.prepare(`UPDATE channels SET thumb_style = 'url' WHERE thumb_style = 'text' AND logo_url IS NOT NULL AND TRIM(logo_url) != ''`).run();
 
 module.exports = db;

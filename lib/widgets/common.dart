@@ -65,7 +65,7 @@ class LiveBadge extends StatelessWidget {
   }
 }
 
-/// Channel logo from the backend; falls back to a styled wordmark when no logo URL is set.
+/// Channel thumbnail: styled text wordmark, remote image URL, or emoji — chosen in admin.
 class ChannelLogo extends StatelessWidget {
   const ChannelLogo({super.key, required this.channel, this.height = 44});
   final Channel channel;
@@ -75,21 +75,28 @@ class ChannelLogo extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final url = channel.logoUrl;
-    if (url != null && url.isNotEmpty) {
+    if (channel.useEmoji) {
+      return SizedBox(
+        height: height,
+        child: Center(
+          child: Text(channel.logoUrl!.trim(), style: TextStyle(fontSize: height * 0.85, height: 1)),
+        ),
+      );
+    }
+    if (channel.useImage) {
       return CachedNetworkImage(
-        imageUrl: url,
+        imageUrl: channel.logoUrl!,
         height: height,
         fit: BoxFit.contain,
         fadeInDuration: const Duration(milliseconds: 150),
-        errorWidget: (_, __, ___) => _fallback(),
+        errorWidget: (_, __, ___) => _wordmark(),
         placeholder: (_, __) => SizedBox(height: height),
       );
     }
-    return _fallback();
+    return _wordmark();
   }
 
-  Widget _fallback() {
+  Widget _wordmark() {
     final color = _palette[channel.name.codeUnits.fold<int>(0, (a, b) => a + b) % _palette.length];
     final words = channel.name.split(' ');
     final main = words.first;

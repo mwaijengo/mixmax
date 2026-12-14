@@ -3,10 +3,16 @@ function parseStreams(raw) {
 }
 
 function channel(row, { withStreams = false } = {}) {
+  // text = styled channel name, url = logo_url image, emoji = logo_url holds the emoji character(s)
+  let thumbStyle = String(row.thumb_style || '').toLowerCase();
+  if (!['text', 'url', 'emoji'].includes(thumbStyle)) {
+    thumbStyle = row.logo_url ? 'url' : 'text';
+  }
   const out = {
     id: row.id,
     slug: row.slug,
     name: row.name,
+    thumbStyle,
     logoUrl: row.logo_url || null,
     category: row.category_id || null,
     isFeatured: !!row.is_featured,

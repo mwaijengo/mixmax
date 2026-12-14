@@ -4,6 +4,8 @@ class Channel {
   final int id;
   final String slug;
   final String name;
+  /// How the card thumbnail is drawn: text (wordmark), url (image), or emoji.
+  final String thumbStyle;
   final String? logoUrl;
   final String? category;
   final bool isFeatured;
@@ -15,6 +17,7 @@ class Channel {
     required this.id,
     required this.slug,
     required this.name,
+    this.thumbStyle = 'text',
     this.logoUrl,
     this.category,
     this.isFeatured = false,
@@ -23,17 +26,27 @@ class Channel {
     this.qualities = const [],
   });
 
-  factory Channel.fromJson(Map<String, dynamic> j) => Channel(
-        id: j['id'] as int,
-        slug: j['slug'] as String,
-        name: j['name'] as String,
-        logoUrl: j['logoUrl'] as String?,
-        category: j['category'] as String?,
-        isFeatured: j['isFeatured'] == true,
-        isFree: j['isFree'] == true,
-        isLive: j['isLive'] != false,
-        qualities: ((j['qualities'] as List?) ?? const []).map((e) => e.toString()).toList(),
-      );
+  bool get useEmoji => thumbStyle == 'emoji' && logoUrl != null && logoUrl!.trim().isNotEmpty;
+  bool get useImage => thumbStyle == 'url' && logoUrl != null && logoUrl!.trim().isNotEmpty;
+
+  factory Channel.fromJson(Map<String, dynamic> j) {
+    final style = (j['thumbStyle'] as String?)?.toLowerCase();
+    final logo = j['logoUrl'] as String?;
+    return Channel(
+      id: j['id'] as int,
+      slug: j['slug'] as String,
+      name: j['name'] as String,
+      thumbStyle: (style == 'url' || style == 'emoji' || style == 'text')
+          ? style!
+          : (logo != null && logo.isNotEmpty ? 'url' : 'text'),
+      logoUrl: logo,
+      category: j['category'] as String?,
+      isFeatured: j['isFeatured'] == true,
+      isFree: j['isFree'] == true,
+      isLive: j['isLive'] != false,
+      qualities: ((j['qualities'] as List?) ?? const []).map((e) => e.toString()).toList(),
+    );
+  }
 }
 
 class StreamSource {
