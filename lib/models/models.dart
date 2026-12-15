@@ -62,6 +62,21 @@ class StreamInfo {
   StreamInfo({required this.url, this.format = 'auto', this.drm, this.headers = const {}});
 
   bool get isDash => format == 'dash' || (format == 'auto' && url.toLowerCase().contains('.mpd'));
+
+  /// YouTube video id when the link is a YouTube page (watch, youtu.be, live, shorts, embed), else null.
+  String? get youTubeId {
+    final u = Uri.tryParse(url.trim());
+    if (u == null) return null;
+    final host = u.host.toLowerCase().replaceFirst(RegExp(r'^(www\.|m\.|music\.)'), '');
+    if (host == 'youtu.be') return u.pathSegments.isEmpty ? null : u.pathSegments.first;
+    if (host != 'youtube.com' && host != 'youtube-nocookie.com') return null;
+    if (u.queryParameters['v'] != null) return u.queryParameters['v'];
+    final seg = u.pathSegments;
+    if (seg.length >= 2 && const ['live', 'shorts', 'embed', 'v'].contains(seg.first)) return seg[1];
+    return null;
+  }
+
+  bool get isYouTube => youTubeId != null;
   bool get isHls => format == 'hls' || (format == 'auto' && url.toLowerCase().contains('.m3u8'));
 
   /// Only a plain link (no DRM, no special headers) can be handed to an outside player.
@@ -314,6 +329,7 @@ class RemoteConfig {
   String get privacyUrl => s('privacyUrl');
 
   PlayerSettings get player => PlayerSettings.fromJson(raw['player']);
+  AboutInfo get about => AboutInfo.fromConfig(this);
   PaymentSettings get payments => PaymentSettings.fromJson(raw['payments']);
 }
 
@@ -323,8 +339,41 @@ String _str(dynamic v, String d) => v is String ? v : d;
 
 /// Player behaviour set from the admin (server). The defaults here are only used
 /// when the server can't be reached; they match the server's own defaults.
+/// The in-app player engines and the order to try them in.
+class PlayerEngines {
+  static const all = ['exo', 'webview', 'basic'];
+  static const labels = {
+    'auto': 'Auto (Inapendekezwa)',
+    'exo': 'ExoPlayer',
+    'webview': 'Web Player',
+    'basic': 'Player Rahisi',
+  };
+  static String parse(Object? v) => all.contains(v) ? v as String : 'auto';
+
+  /// Engines to try, best first. Fixed cases: YouTube only plays in YouTube's player and DRM only
+  /// in ExoPlayer. Otherwise: the admin's choice for this channel, then the user's choice from
+  /// Settings, then the admin default, then the best order for the link type. With the admin's
+  /// "fallback" off, only the first one is tried.
+  static List<String> orderFor(StreamInfo s, PlayerSettings st, String userPick) {
+    if (s.isYouTube) return const ['youtube'];
+    if (s.drm != null) return const ['exo'];
+    final byType = s.isDash
+        ? const ['exo', 'webview', 'basic']
+        : s.isHls
+            ? const ['exo', 'webview', 'basic']
+            : const ['exo', 'basic', 'webview']; // MP4 / plain files / unknown
+    final out = <String>[];
+    for (final e in [st.channelEngine, userPick, st.engine, ...byType]) {
+      if (e != null && all.contains(e) && !out.contains(e)) out.add(e);
+    }
+    return st.fallbackEngine ? out : out.take(1).toList();
+  }
+}
+
 class PlayerSettings {
-  final String engine; // exo | basic
+  final String engine; // auto | exo | webview | basic (admin default for all channels)
+  /// Engine the admin forced for this one channel (sent with its stream), or null.
+  final String? channelEngine;
   final bool fallbackEngine;
   final String userAgent;
   final int retries;
@@ -338,12 +387,13 @@ class PlayerSettings {
   final String notice;
 
   const PlayerSettings({
-    this.engine = 'exo',
+    this.engine = 'auto',
+    this.channelEngine,
     this.fallbackEngine = true,
     this.userAgent = 'MixMax/1.0 (Android)',
     this.retries = 3,
     this.retryDelaySeconds = 2,
-    this.startTimeoutSeconds = 25,
+    this.startTimeoutSeconds = 15,
     this.liveStream = true,
     this.minBufferMs = 15000,
     this.maxBufferMs = 50000,
@@ -359,7 +409,8 @@ class PlayerSettings {
     final j = raw is Map ? raw : const {};
     const d = PlayerSettings();
     return PlayerSettings(
-      engine: j['engine'] == 'basic' ? 'basic' : 'exo',
+      engine: PlayerEngines.parse(j['defaultEngine'] ?? j['engine']),
+      channelEngine: PlayerEngines.all.contains(j['channelEngine']) ? j['channelEngine'] as String : null,
       fallbackEngine: _bool(j['fallbackEngine'], d.fallbackEngine),
       userAgent: _str(j['userAgent'], d.userAgent).trim().isEmpty ? d.userAgent : _str(j['userAgent'], d.userAgent),
       retries: _int(j['retries'], d.retries),
@@ -450,4 +501,39 @@ class PaymentSettings {
   }
 
   String nameOf(String id) => networks.where((n) => n.id == id).map((n) => n.name).firstOrNull ?? id;
+}
+
+
+/// "Kuhusu MixMax" page content, written by the admin (About page).
+class AboutInfo {
+  final String tagline;
+  final String intro;
+  final List<({String title, String body})> sections;
+  final List<({String label, String url, String icon})> links;
+  final String footer;
+  const AboutInfo({this.tagline = 'Burudani Isiyoisha', this.intro = '', this.sections = const [], this.links = const [], this.footer = ''});
+
+  /// From /config "about"; servers from before the About page send only aboutText / termsUrl / privacyUrl.
+  factory AboutInfo.fromConfig(RemoteConfig c) {
+    final j = c.raw['about'];
+    if (j is! Map) {
+      return AboutInfo(intro: c.aboutText, links: [
+        if (c.termsUrl.isNotEmpty) (label: 'Vigezo na Masharti', url: c.termsUrl, icon: 'document'),
+        if (c.privacyUrl.isNotEmpty) (label: 'Sera ya Faragha', url: c.privacyUrl, icon: 'privacy'),
+      ]);
+    }
+    return AboutInfo(
+      tagline: _str(j['tagline'], 'Burudani Isiyoisha'),
+      intro: _str(j['intro'], ''),
+      sections: [
+        for (final x in (j['sections'] is List ? j['sections'] as List : const []))
+          if (x is Map) (title: _str(x['title'], ''), body: _str(x['body'], '')),
+      ],
+      links: [
+        for (final x in (j['links'] is List ? j['links'] as List : const []))
+          if (x is Map && _str(x['url'], '').isNotEmpty) (label: _str(x['label'], ''), url: _str(x['url'], ''), icon: _str(x['icon'], 'link')),
+      ],
+      footer: _str(j['footer'], ''),
+    );
+  }
 }

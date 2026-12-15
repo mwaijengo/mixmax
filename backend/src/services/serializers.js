@@ -38,9 +38,12 @@ function stream(row) {
 }
 
 /** Global player settings with this channel's engine choice applied. */
+// Player settings sent with a stream. New apps use defaultEngine + channelEngine and pick the order
+// themselves; `engine` stays exo/basic for apps from before the web player and auto existed.
 function playerFor(row, settings) {
-  const engine = ['exo', 'basic'].includes(row.player_engine) ? row.player_engine : settings.engine;
-  return { ...settings, engine };
+  const channelEngine = ['exo', 'webview', 'basic'].includes(row.player_engine) ? row.player_engine : null;
+  const chosen = channelEngine || settings.engine;
+  return { ...settings, defaultEngine: settings.engine, channelEngine, engine: chosen === 'basic' ? 'basic' : 'exo' };
 }
 
 function channel(row, { withStreams = false } = {}) {

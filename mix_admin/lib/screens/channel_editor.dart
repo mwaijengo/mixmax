@@ -728,14 +728,20 @@ class _ChannelEditorState extends State<ChannelEditor> {
       [
         _segments<String>(
           value: _engine,
-          options: const [('default', 'Default', Icons.settings_suggest_rounded), ('exo', 'ExoPlayer', Icons.hd_rounded), ('basic', 'Basic', Icons.play_circle_outline_rounded)],
+          options: const [
+            ('default', 'Default', Icons.settings_suggest_rounded),
+            ('exo', 'Exo', Icons.hd_rounded),
+            ('webview', 'Web', Icons.language_rounded),
+            ('basic', 'Basic', Icons.play_circle_outline_rounded),
+          ],
           onChanged: (v) => setState(() => _engine = v),
         ),
         Text(
           switch (_engine) {
-            'exo' => 'Always ExoPlayer: HD/SD switching and DRM.',
-            'basic' => _drm != 'none' ? 'Basic can\'t play DRM: this channel will still use ExoPlayer.' : 'Always the basic player: no quality list, but plays some links ExoPlayer refuses.',
-            _ => 'Uses the engine chosen in Player settings.',
+            'exo' => 'ExoPlayer first: HD/SD switching and DRM. Others still take over if it fails.',
+            'webview' => _drm != 'none' ? 'The web player doesn\'t do DRM here: this channel will still use ExoPlayer.' : 'Web player (Shaka) first: try it for links ExoPlayer refuses.',
+            'basic' => _drm != 'none' ? 'Basic can\'t play DRM: this channel will still use ExoPlayer.' : 'Basic player first: no quality list, but plays some links ExoPlayer refuses.',
+            _ => 'Uses the user\'s choice, then the engine chosen in Player settings.',
           },
           style: const TextStyle(color: C.dim, fontSize: 12.5),
         ),

@@ -33,7 +33,11 @@ class AppState extends ChangeNotifier {
 
   // Preferences
   PlayerMode playerMode = PlayerMode.internal;
+  /// In-app engine the user picked in Settings: auto | exo | webview | basic.
+  String playerEngine = 'auto';
   QualityPref quality = QualityPref.auto;
+  /// Player picture fit: contain | fit | fill (stretch) | cover (zoom). Remembered between channels.
+  String videoFit = 'contain';
 
   // Navigation (bottom tabs) - lets any screen jump to a tab, e.g. paywall -> Malipo.
   final ValueNotifier<int> tab = ValueNotifier(0);
@@ -56,6 +60,8 @@ class AppState extends ChangeNotifier {
     _prefs = await SharedPreferences.getInstance();
     playerMode = _prefs.getString('playerMode') == 'external' ? PlayerMode.external : PlayerMode.internal;
     quality = QualityPref.parse(_prefs.getString('quality'));
+    playerEngine = PlayerEngines.parse(_prefs.getString('playerEngine'));
+    videoFit = _prefs.getString('videoFit') ?? 'contain';
     api.token = _prefs.getString('token');
     await refreshAll();
   }
@@ -78,6 +84,25 @@ class AppState extends ChangeNotifier {
       notifyListeners();
     }
   }
+
+  // ---------- First-time payment guide ----------
+
+  /// New users (never subscribed, guide not seen yet) get the step-by-step payment guide
+  /// the first time they open a locked channel.
+  bool get isNewForPayGuide => !isSubscribed && subscription == null && !(_prefs.getBool('payGuideDone') ?? false);
+
+  Future<void> markPayGuideDone() => _prefs.setBool('payGuideDone', true);
+
+  /// Bumped to ask the payment screen to run the guide (after switching to that tab).
+  final ValueNotifier<int> payGuideRequest = ValueNotifier(0);
+
+  void startPayGuide() {
+    goToPayments();
+    payGuideRequest.value++;
+  }
+
+  /// This phone's ID (made on first launch). Users copy its short form for support.
+  String get deviceId => _prefs.getString('deviceId') ?? '';
 
   Future<void> _ensureSession() async {
     if (api.token != null) return;
@@ -139,8 +164,31 @@ class AppState extends ChangeNotifier {
     return res.map((e) => Channel.fromJson(e as Map<String, dynamic>)).toList();
   }
 
-  /// The stream plus the player settings to use for it, fresh from the server on every play.
-  Future<(StreamInfo, PlayerSettings)> streamFor(int channelId) async {
+  // Stream answers, kept briefly so a tap can start loading before the player screen opens
+  // and reopening a channel is instant. Failed requests are never kept.
+  final Map<int, ({DateTime at, Future<(StreamInfo, PlayerSettings)> future})> _streamCache = {};
+  static const _streamCacheFor = Duration(seconds: 45);
+
+  /// The stream plus the player settings to use for it (fresh from the server, cached for 45 s).
+  Future<(StreamInfo, PlayerSettings)> streamFor(int channelId) {
+    final hit = _streamCache[channelId];
+    if (hit != null && DateTime.now().difference(hit.at) < _streamCacheFor) return hit.future;
+    final f = _fetchStream(channelId);
+    _streamCache[channelId] = (at: DateTime.now(), future: f);
+    f.catchError((Object _) {
+      _streamCache.remove(channelId);
+      return (StreamInfo(url: ''), const PlayerSettings());
+    });
+    return f;
+  }
+
+  /// Starts loading a channel's stream in the background (errors are handled when it's used).
+  void prefetchStream(int channelId) => streamFor(channelId).ignore();
+
+  /// Drops cached streams, e.g. after "Jaribu Tena" so the newest link from the admin is used.
+  void forgetStream(int channelId) => _streamCache.remove(channelId);
+
+  Future<(StreamInfo, PlayerSettings)> _fetchStream(int channelId) async {
     final res = await api.get('/channels/$channelId/stream') as Map<String, dynamic>;
     final player = res['player'] is Map ? PlayerSettings.fromJson(res['player']) : config.player;
     if (res['stream'] is Map) return (StreamInfo.fromJson(Map<String, dynamic>.from(res['stream'] as Map)), player);
@@ -204,6 +252,24 @@ class AppState extends ChangeNotifier {
     await _prefs.setString('playerMode', m.name);
     notifyListeners();
   }
+
+  /// Settings > Set Player: an in-app engine ('auto', 'exo', 'webview', 'basic') or 'external'.
+  Future<void> setPlayerChoice(String choice) async {
+    if (choice == 'external') {
+      playerMode = PlayerMode.external;
+    } else {
+      playerMode = PlayerMode.internal;
+      playerEngine = PlayerEngines.parse(choice);
+      await _prefs.setString('playerEngine', playerEngine);
+    }
+    await _prefs.setString('playerMode', playerMode.name);
+    notifyListeners();
+  }
+
+  String get playerChoiceLabel =>
+      playerMode == PlayerMode.external ? 'Player ya nje (VLC, MX...)' : PlayerEngines.labels[playerEngine]!;
+
+  Future<void> setVideoFit(String fit) => _prefs.setString('videoFit', videoFit = fit);
 
   Future<void> setQuality(QualityPref q) async {
     quality = q;

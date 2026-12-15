@@ -9,6 +9,7 @@ import '../core/session.dart';
 import '../core/theme.dart';
 import '../widgets/form.dart';
 import '../widgets/ui.dart';
+import 'grant_access.dart';
 import 'content_pages.dart';
 
 typedef _Map = Map<String, dynamic>;
@@ -171,7 +172,7 @@ class _UserTile extends StatelessWidget {
             : Column(crossAxisAlignment: CrossAxisAlignment.end, children: [
                 Pill(sub['planName'].toString().toUpperCase(), color: C.ok),
                 const SizedBox(height: 4),
-                Text('${sub['daysLeft']}d left', style: const TextStyle(color: C.dim, fontSize: 12)),
+                Text('${_timeLeft(sub['expiresAt'])} left', style: const TextStyle(color: C.dim, fontSize: 12)),
               ]),
       ]),
     );
@@ -222,17 +223,19 @@ class _UserDetailState extends State<UserDetail> {
   }
 
   Future<void> _grant() async {
-    final plans = await loadOptions(_api, '/plans');
-    if (!mounted) return;
-    final r = await showForm(
+    final u = _u!;
+    final sub = u['subscription'] as Map?;
+    final name = (u['name'] ?? '').toString();
+    final saved = await showPanel<bool>(
       context,
-      title: 'Grant a plan',
-      submitLabel: 'Grant access',
-      isCreate: true,
-      fields: [F('planId', 'Plan', FT.select, required: true, options: plans, help: 'Days are added on top of any time the user already has.')],
+      GrantAccessSheet(
+        api: _api,
+        userId: widget.userId,
+        userName: name.isNotEmpty ? name : 'Guest #${u['id']}',
+        currentExpiry: sub == null ? null : DateTime.tryParse(sub['expiresAt'].toString())?.toLocal(),
+      ),
     );
-    if (r?.data == null) return;
-    await _run(() => _api.post('/users/${widget.userId}/grant', {'planId': r!.data!['planId']}), 'Plan granted');
+    if (saved == true) await _load();
   }
 
   Future<void> _revoke() async {
@@ -324,14 +327,14 @@ class _UserDetailState extends State<UserDetail> {
                 Expanded(
                   child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
                     Text(sub == null ? 'No active plan' : sub['planName'].toString(), style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700)),
-                    Text(sub == null ? 'This user cannot watch paid channels.' : 'Expires ${Fmt.date(sub['expiresAt'])} · ${sub['daysLeft']} days left', style: const TextStyle(color: C.dim, fontSize: 13)),
+                    Text(sub == null ? 'This user cannot watch paid channels.' : 'Until ${Fmt.dateTime(sub['expiresAt'])} · ${_timeLeft(sub['expiresAt'])} left', style: const TextStyle(color: C.dim, fontSize: 13)),
                   ]),
                 ),
               ]),
             ),
             const SizedBox(height: 14),
             Wrap(spacing: 10, runSpacing: 10, children: [
-              FilledButton.icon(onPressed: _busy ? null : _grant, icon: const Icon(Icons.card_giftcard_rounded, size: 19), label: const Text('Grant plan')),
+              FilledButton.icon(onPressed: _busy ? null : _grant, icon: const Icon(Icons.more_time_rounded, size: 19), label: Text(sub == null ? 'Grant access' : 'Manage time')),
               if (sub != null) OutlinedButton.icon(onPressed: _busy ? null : _revoke, icon: const Icon(Icons.block_rounded, size: 19), label: const Text('End access')),
               OutlinedButton.icon(onPressed: _busy ? null : _notify, icon: const Icon(Icons.notifications_active_outlined, size: 19), label: const Text('Message')),
               OutlinedButton.icon(onPressed: _busy ? null : _edit, icon: const Icon(Icons.edit_outlined, size: 19), label: const Text('Edit')),
@@ -342,6 +345,11 @@ class _UserDetailState extends State<UserDetail> {
                 style: OutlinedButton.styleFrom(foregroundColor: C.bad, side: BorderSide(color: C.bad.withAlpha(90))),
               ),
             ]),
+            const SectionLabel('Access history'),
+            if ((u['subscriptions'] as List? ?? const []).isEmpty)
+              const Text('No access granted yet.', style: TextStyle(color: C.dim))
+            else
+              for (final h in (u['subscriptions'] as List).cast<Map>().take(10)) _historyRow(h),
             const SectionLabel('Payments'),
             if (payments.isEmpty)
               const Text('No payments yet.', style: TextStyle(color: C.dim))
@@ -368,6 +376,42 @@ class _UserDetailState extends State<UserDetail> {
       ),
     ]);
   }
+}
+
+String _timeLeft(dynamic iso) {
+  final end = DateTime.tryParse('$iso');
+  if (end == null) return '';
+  final d = end.difference(DateTime.now());
+  if (d <= Duration.zero) return 'no time';
+  if (d.inDays > 0) return '${d.inDays}d ${d.inHours % 24}h';
+  if (d.inHours > 0) return '${d.inHours}h ${d.inMinutes % 60}m';
+  return '${d.inMinutes.clamp(1, 59)}m';
+}
+
+Widget _historyRow(Map h) {
+  final end = DateTime.tryParse('${h['expires_at']}');
+  final active = end != null && end.isAfter(DateTime.now()) && (DateTime.tryParse('${h['starts_at']}')?.isBefore(end) ?? true);
+  final admin = h['source'] == 'admin';
+  final note = (h['note'] ?? '').toString();
+  return Padding(
+    padding: const EdgeInsets.only(bottom: 8),
+    child: Panel(
+      color: C.surface2,
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      child: Row(children: [
+        Icon(admin ? Icons.card_giftcard_rounded : Icons.payments_rounded, size: 20, color: active ? C.ok : C.dim),
+        const SizedBox(width: 10),
+        Expanded(
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Text('${h['plan_name'] ?? h['plan_id']} · ${admin ? 'by admin' : 'paid'}', style: const TextStyle(fontWeight: FontWeight.w600)),
+            Text('${Fmt.dateTime(h['starts_at'])} → ${Fmt.dateTime(h['expires_at'])}', style: const TextStyle(color: C.dim, fontSize: 12.5)),
+            if (note.isNotEmpty) Text(note, style: const TextStyle(color: C.dim, fontSize: 12.5, fontStyle: FontStyle.italic)),
+          ]),
+        ),
+        if (active) const Pill('ACTIVE', color: C.ok),
+      ]),
+    ),
+  );
 }
 
 Color statusColor(String s) => switch (s) {

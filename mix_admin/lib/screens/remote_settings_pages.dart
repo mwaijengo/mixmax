@@ -63,6 +63,10 @@ abstract class _SettingsState<T extends StatefulWidget> extends State<T> {
 
   void afterLoad() {}
 
+  /// Disposes text controllers after the current frame: the fields using them are still on
+  /// screen until the rebuild finishes, and disposing earlier crashes them.
+  void disposeLater(VoidCallback dispose) => WidgetsBinding.instance.addPostFrameCallback((_) => dispose());
+
   /// Current form values to send.
   Map<String, dynamic> collect() {
     final out = Map<String, dynamic>.from(values);
@@ -200,27 +204,32 @@ class _PlayerSettingsPageState extends _SettingsState<PlayerSettingsPage> {
 
   @override
   List<Widget> buildSections() => [
-        group('Engine', Icons.smart_display_rounded, subtitle: 'The app has two players built in. A channel can override this in its editor.', [
+        group('Engine', Icons.smart_display_rounded, subtitle: 'The app has three players built in. Users can pick their own in Settings; a channel can override both in its editor.', [
           SegmentedButton<String>(
             showSelectedIcon: false,
             style: SegmentedButton.styleFrom(selectedBackgroundColor: C.accent, selectedForegroundColor: Colors.white, foregroundColor: C.dim, side: const BorderSide(color: C.line)),
             segments: const [
-              ButtonSegment(value: 'exo', label: Text('ExoPlayer'), icon: Icon(Icons.hd_rounded, size: 18)),
+              ButtonSegment(value: 'auto', label: Text('Auto'), icon: Icon(Icons.auto_awesome_rounded, size: 18)),
+              ButtonSegment(value: 'exo', label: Text('Exo'), icon: Icon(Icons.hd_rounded, size: 18)),
+              ButtonSegment(value: 'webview', label: Text('Web'), icon: Icon(Icons.language_rounded, size: 18)),
               ButtonSegment(value: 'basic', label: Text('Basic'), icon: Icon(Icons.play_circle_outline_rounded, size: 18)),
             ],
-            selected: {(values['engine'] ?? 'exo').toString()},
+            selected: {(values['engine'] ?? 'auto').toString()},
             onSelectionChanged: (s) => setState(() => values['engine'] = s.first),
           ),
           Text(
-            values['engine'] == 'basic'
-                ? 'Basic: Flutter\'s own player. No DRM or in-player quality list, but sometimes plays links ExoPlayer refuses.'
-                : 'ExoPlayer: quality switching (HD/SD), ClearKey and Widevine, buffering control. Recommended.',
+            switch (values['engine']) {
+              'exo' => 'ExoPlayer first: quality switching (HD/SD), ClearKey and Widevine, buffering control.',
+              'webview' => 'Web player first: Shaka Player in a WebView. Sends Referer/Origin by loading the page at that address; the stream server must allow it (CORS).',
+              'basic' => 'Basic first: Flutter\'s own player. No DRM or quality list, light on old phones.',
+              _ => 'Auto (recommended): picks the best engine for each link (HLS, DASH, MP4) and switches instantly if it fails. YouTube links always use YouTube\'s player; DRM always ExoPlayer.',
+            },
             style: const TextStyle(color: C.dim, fontSize: 12.5),
           ),
-          toggle('fallbackEngine', 'Try the other engine on failure', help: 'If a channel fails after all retries, switch engines once before showing an error. DRM channels always use ExoPlayer.'),
+          toggle('fallbackEngine', 'Switch engine on failure', help: 'If an engine fails, the app moves straight to the next one, then retries the whole list. DRM channels always use ExoPlayer.'),
         ]),
         group('Reconnecting', Icons.sync_rounded, [
-          pair(number('retries', 'Retries', help: 'Per engine. Default ${defaults['retries']}'), number('retryDelaySeconds', 'Retry delay', unit: 's', help: 'Grows each try. Default ${defaults['retryDelaySeconds']}')),
+          pair(number('retries', 'Retries', help: 'Rounds through all engines. Default ${defaults['retries']}'), number('retryDelaySeconds', 'Retry delay', unit: 's', help: 'Grows each try. Default ${defaults['retryDelaySeconds']}')),
           number('startTimeoutSeconds', 'Start timeout', unit: 's', help: 'No picture after this long counts as a failure. Default ${defaults['startTimeoutSeconds']}'),
         ]),
         group('Buffering (ExoPlayer)', Icons.hourglass_bottom_rounded, subtitle: 'Bigger buffers stall less on weak networks but start slower.', [
@@ -275,7 +284,7 @@ class _PaymentSettingsPageState extends _SettingsState<PaymentSettingsPage> {
   @override
   void afterLoad() {
     for (final n in _nets) {
-      n.dispose();
+      disposeLater(n.dispose);
     }
     _nets = [for (final n in (values['networks'] as List? ?? const [])) _Net(n as Map)];
   }
@@ -361,11 +370,248 @@ class _PaymentSettingsPageState extends _SettingsState<PaymentSettingsPage> {
           IconButton(tooltip: 'Up', onPressed: i == 0 ? null : () => setState(() => _nets.insert(i - 1, _nets.removeAt(i))), icon: const Icon(Icons.arrow_upward_rounded, size: 20)),
           IconButton(
             tooltip: 'Remove',
-            onPressed: _nets.length <= 1 ? null : () => setState(() => _nets.removeAt(i).dispose()),
+            onPressed: _nets.length <= 1 ? null : () => setState(() => disposeLater(_nets.removeAt(i).dispose)),
             icon: const Icon(Icons.delete_outline_rounded, size: 20, color: C.bad),
           ),
         ]),
       ]),
     );
   }
+}
+
+/* ------------------------------ About page ------------------------------ */
+
+/// Icons a link can use; the user app has the same list.
+const aboutLinkIcons = <String, (IconData, String)>{
+  'link': (Icons.link_rounded, 'Link'),
+  'web': (Icons.language_rounded, 'Website'),
+  'whatsapp': (Icons.chat_rounded, 'WhatsApp'),
+  'facebook': (Icons.facebook_rounded, 'Facebook'),
+  'instagram': (Icons.camera_alt_rounded, 'Instagram'),
+  'x': (Icons.tag_rounded, 'X / Twitter'),
+  'youtube': (Icons.smart_display_rounded, 'YouTube'),
+  'tiktok': (Icons.music_note_rounded, 'TikTok'),
+  'telegram': (Icons.send_rounded, 'Telegram'),
+  'email': (Icons.email_rounded, 'Email'),
+  'phone': (Icons.phone_rounded, 'Phone'),
+  'document': (Icons.description_rounded, 'Document'),
+  'privacy': (Icons.privacy_tip_rounded, 'Privacy'),
+  'help': (Icons.help_rounded, 'Help'),
+  'star': (Icons.star_rounded, 'Rate / star'),
+};
+
+class _AboutSection {
+  _AboutSection(String title, String body)
+      : title = TextEditingController(text: title),
+        body = TextEditingController(text: body);
+  final TextEditingController title, body;
+  Map<String, String> toJson() => {'title': title.text.trim(), 'body': body.text.trim()};
+  void dispose() {
+    title.dispose();
+    body.dispose();
+  }
+}
+
+class _AboutLink {
+  _AboutLink(String label, String url, this.icon)
+      : label = TextEditingController(text: label),
+        url = TextEditingController(text: url);
+  final TextEditingController label, url;
+  String icon;
+  Map<String, String> toJson() => {'label': label.text.trim(), 'url': url.text.trim(), 'icon': icon};
+  void dispose() {
+    label.dispose();
+    url.dispose();
+  }
+}
+
+class AboutSettingsPage extends StatefulWidget {
+  const AboutSettingsPage({super.key});
+  @override
+  State<AboutSettingsPage> createState() => _AboutSettingsPageState();
+}
+
+class _AboutSettingsPageState extends _SettingsState<AboutSettingsPage> {
+  @override
+  String get section => 'about';
+  @override
+  String get title => 'About page';
+
+  final List<_AboutSection> _sections = [];
+  final List<_AboutLink> _links = [];
+
+  @override
+  void afterLoad() {
+    for (final s in _sections) {
+      disposeLater(s.dispose);
+    }
+    for (final l in _links) {
+      disposeLater(l.dispose);
+    }
+    _sections
+      ..clear()
+      ..addAll([
+        for (final s in (values['sections'] as List? ?? const []))
+          _AboutSection('${(s as Map)['title'] ?? ''}', '${s['body'] ?? ''}'),
+      ]);
+    _links
+      ..clear()
+      ..addAll([
+        for (final l in (values['links'] as List? ?? const []))
+          _AboutLink('${(l as Map)['label'] ?? ''}', '${l['url'] ?? ''}', aboutLinkIcons.containsKey(l['icon']) ? l['icon'] as String : 'link'),
+      ]);
+  }
+
+  @override
+  Map<String, dynamic> collect() => {
+        ...super.collect(),
+        'sections': [for (final s in _sections) s.toJson()],
+        'links': [for (final l in _links) l.toJson()],
+      };
+
+  @override
+  void dispose() {
+    for (final s in _sections) {
+      s.dispose();
+    }
+    for (final l in _links) {
+      l.dispose();
+    }
+    super.dispose();
+  }
+
+  void _move<X>(List<X> list, int i, int by) => setState(() {
+        final j = i + by;
+        if (j < 0 || j >= list.length) return;
+        final x = list.removeAt(i);
+        list.insert(j, x);
+      });
+
+  Widget _itemBar({required IconData icon, required String label, required int i, required int count, required VoidCallback onUp, required VoidCallback onDown, required VoidCallback onDelete}) =>
+      Row(children: [
+        Icon(icon, size: 18, color: C.accent),
+        const SizedBox(width: 6),
+        Expanded(child: Text(label, style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13.5))),
+        IconButton(tooltip: 'Move up', visualDensity: VisualDensity.compact, onPressed: i == 0 ? null : onUp, icon: const Icon(Icons.arrow_upward_rounded, size: 18)),
+        IconButton(tooltip: 'Move down', visualDensity: VisualDensity.compact, onPressed: i == count - 1 ? null : onDown, icon: const Icon(Icons.arrow_downward_rounded, size: 18)),
+        IconButton(tooltip: 'Remove', visualDensity: VisualDensity.compact, onPressed: onDelete, icon: const Icon(Icons.delete_outline_rounded, size: 18, color: Colors.redAccent)),
+      ]);
+
+  Widget _box(Widget child) => Container(
+        padding: const EdgeInsets.fromLTRB(12, 6, 8, 12),
+        decoration: BoxDecoration(border: Border.all(color: C.line), borderRadius: BorderRadius.circular(12)),
+        child: child,
+      );
+
+  void _addLink(String icon, String label, String url) => setState(() => _links.add(_AboutLink(label, url, icon)));
+
+  @override
+  List<Widget> buildSections() => [
+        group('Top of the page', Icons.info_outline_rounded, subtitle: 'Users see this in Settings > Kuhusu MixMax, under the logo and app version.', [
+          text('tagline', 'Tagline', help: 'Short line under the logo, e.g. Burudani Isiyoisha'),
+          TextField(
+            controller: ctl['intro'] ??= TextEditingController(text: (values['intro'] ?? '').toString()),
+            minLines: 4,
+            maxLines: 12,
+            onChanged: (_) => setState(() {}),
+            decoration: const InputDecoration(
+              labelText: 'Introduction',
+              alignLabelWithHint: true,
+              helperText: 'The main paragraph about MixMax. Leave a blank line between paragraphs.',
+            ),
+          ),
+        ]),
+        group('Sections', Icons.view_agenda_rounded, subtitle: 'Headings with text, e.g. "Tunachotoa", "Jinsi ya kulipia", "Masaa ya huduma". Lines starting with "- " show as bullet points.', [
+          if (_sections.isEmpty) const Text('No sections yet.', style: TextStyle(color: C.dim)),
+          for (var i = 0; i < _sections.length; i++)
+            _box(Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+              _itemBar(
+                icon: Icons.notes_rounded,
+                label: 'Section ${i + 1}',
+                i: i,
+                count: _sections.length,
+                onUp: () => _move(_sections, i, -1),
+                onDown: () => _move(_sections, i, 1),
+                onDelete: () => setState(() => disposeLater(_sections.removeAt(i).dispose)),
+              ),
+              TextField(controller: _sections[i].title, onChanged: (_) => setState(() {}), decoration: const InputDecoration(labelText: 'Heading')),
+              const SizedBox(height: 10),
+              TextField(
+                controller: _sections[i].body,
+                minLines: 3,
+                maxLines: 12,
+                onChanged: (_) => setState(() {}),
+                decoration: const InputDecoration(labelText: 'Text', alignLabelWithHint: true, hintText: 'Paragraphs...\n- bullet point\n- another bullet'),
+              ),
+            ])),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: OutlinedButton.icon(
+              onPressed: () => setState(() => _sections.add(_AboutSection('', ''))),
+              icon: const Icon(Icons.add_rounded),
+              label: const Text('Add section'),
+            ),
+          ),
+        ]),
+        group('Links', Icons.link_rounded, subtitle: 'Buttons users can tap: website, social media, WhatsApp, email, phone, terms, privacy... Links start with https://, mailto: or tel:.', [
+          if (_links.isEmpty) const Text('No links yet.', style: TextStyle(color: C.dim)),
+          for (var i = 0; i < _links.length; i++)
+            _box(Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+              _itemBar(
+                icon: aboutLinkIcons[_links[i].icon]!.$1,
+                label: _links[i].label.text.trim().isEmpty ? 'Link ${i + 1}' : _links[i].label.text.trim(),
+                i: i,
+                count: _links.length,
+                onUp: () => _move(_links, i, -1),
+                onDown: () => _move(_links, i, 1),
+                onDelete: () => setState(() => disposeLater(_links.removeAt(i).dispose)),
+              ),
+              Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                SizedBox(
+                  width: 170,
+                  child: DropdownButtonFormField<String>(
+                    initialValue: _links[i].icon,
+                    isExpanded: true,
+                    decoration: const InputDecoration(labelText: 'Icon'),
+                    items: [
+                      for (final e in aboutLinkIcons.entries)
+                        DropdownMenuItem(value: e.key, child: Row(children: [Icon(e.value.$1, size: 18), const SizedBox(width: 8), Flexible(child: Text(e.value.$2, overflow: TextOverflow.ellipsis))])),
+                    ],
+                    onChanged: (v) => setState(() => _links[i].icon = v ?? 'link'),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(child: TextField(controller: _links[i].label, onChanged: (_) => setState(() {}), decoration: const InputDecoration(labelText: 'Name shown'))),
+              ]),
+              const SizedBox(height: 10),
+              TextField(
+                controller: _links[i].url,
+                keyboardType: TextInputType.url,
+                onChanged: (_) => setState(() {}),
+                decoration: const InputDecoration(labelText: 'Link', hintText: 'https://…  ·  mailto:info@…  ·  tel:+255…'),
+              ),
+            ])),
+          Wrap(spacing: 8, runSpacing: 8, children: [
+            OutlinedButton.icon(onPressed: () => _addLink('link', '', 'https://'), icon: const Icon(Icons.add_rounded), label: const Text('Add link')),
+            for (final (icon, label, url) in const [
+              ('web', 'Tovuti yetu', 'https://'),
+              ('whatsapp', 'WhatsApp', 'https://wa.me/255'),
+              ('instagram', 'Instagram', 'https://instagram.com/'),
+              ('facebook', 'Facebook', 'https://facebook.com/'),
+              ('email', 'Barua pepe', 'mailto:'),
+              ('phone', 'Piga simu', 'tel:+255'),
+              ('document', 'Vigezo na Masharti', 'https://'),
+              ('privacy', 'Sera ya Faragha', 'https://'),
+            ])
+              ActionChip(
+                avatar: Icon(aboutLinkIcons[icon]!.$1, size: 16),
+                label: Text(aboutLinkIcons[icon]!.$2),
+                onPressed: () => _addLink(icon, label, url),
+              ),
+          ]),
+        ]),
+        group('Bottom of the page', Icons.short_text_rounded, [
+          text('footer', 'Footer', help: 'e.g. © 2026 MixMax. Haki zote zimehifadhiwa.'),
+        ]),
+      ];
 }

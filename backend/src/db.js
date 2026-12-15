@@ -166,6 +166,12 @@ addColumn('channels', 'origin', 'TEXT');
 addColumn('channels', 'user_agent', 'TEXT');
 addColumn('channels', 'extra_headers', 'TEXT');                          // more headers, one "Name: value" per line
 addColumn('channels', 'player_engine', "TEXT NOT NULL DEFAULT 'default'"); // default | exo | basic
+// Admin grants: where a subscription came from and the admin's note.
+addColumn('subscriptions', 'source', "TEXT NOT NULL DEFAULT 'payment'"); // payment | admin
+addColumn('subscriptions', 'note', 'TEXT');
+// Hidden plan used for admin grants of any length ("Zawadi" = gift). Not sold in the app (is_active = 0).
+db.prepare(`INSERT OR IGNORE INTO plans (id, name, price, duration_days, is_popular, is_active, sort)
+            VALUES ('gift', 'Zawadi', 0, 1, 0, 0, 999)`).run();
 db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_fixtures_ext ON fixtures(ext_id)');
 // Move channels from the old multi-link list to the single stream URL (prefer an "Auto" link).
 for (const ch of db.prepare("SELECT id, streams FROM channels WHERE stream_url IS NULL OR TRIM(stream_url) = ''").all()) {

@@ -38,6 +38,7 @@ final _more = <_NavItem>[
   _NavItem('plans', 'Plans', Icons.workspace_premium_rounded, (_) => const PlansPage()),
   _NavItem('player', 'Player settings', Icons.smart_display_rounded, (_) => const PlayerSettingsPage()),
   _NavItem('paysettings', 'Payment settings', Icons.account_balance_wallet_rounded, (_) => const PaymentSettingsPage()),
+  _NavItem('about', 'About page', Icons.info_rounded, (_) => const AboutSettingsPage()),
   _NavItem('settings', 'App settings', Icons.tune_rounded, (_) => const SettingsPage()),
   _NavItem('data', 'Data & account', Icons.storage_rounded, (_) => const DataPage()),
 ];
@@ -64,24 +65,29 @@ class _ShellState extends State<Shell> {
       context: context,
       backgroundColor: C.surface,
       shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(24))),
+      isScrollControlled: true,
+      constraints: BoxConstraints(maxHeight: MediaQuery.of(context).size.height * 0.85),
       builder: (ctx) => SafeArea(
         child: Column(mainAxisSize: MainAxisSize.min, children: [
-          const SizedBox(height: 8),
-          Container(width: 40, height: 4, decoration: BoxDecoration(color: C.line, borderRadius: BorderRadius.circular(4))),
           const Padding(
-            padding: EdgeInsets.fromLTRB(20, 16, 20, 8),
+            padding: EdgeInsets.fromLTRB(20, 8, 20, 8),
             child: Align(
               alignment: Alignment.centerLeft,
               child: Text('More', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700)),
             ),
           ),
-          for (final i in _more)
-            ListTile(
-              leading: Icon(i.icon, color: i.id == _id ? C.accent : C.dim),
-              title: Text(i.label, style: TextStyle(fontWeight: FontWeight.w600, color: i.id == _id ? C.accent : C.text)),
-              trailing: i.id == _id ? const Icon(Icons.check_rounded, color: C.accent, size: 20) : null,
-              onTap: () => Navigator.pop(ctx, i.id),
-            ),
+          // The list scrolls when there are more pages than fit on the screen.
+          Flexible(
+            child: ListView(shrinkWrap: true, children: [
+              for (final i in _more)
+                ListTile(
+                  leading: Icon(i.icon, color: i.id == _id ? C.accent : C.dim),
+                  title: Text(i.label, style: TextStyle(fontWeight: FontWeight.w600, color: i.id == _id ? C.accent : C.text)),
+                  trailing: i.id == _id ? const Icon(Icons.check_rounded, color: C.accent, size: 20) : null,
+                  onTap: () => Navigator.pop(ctx, i.id),
+                ),
+            ]),
+          ),
           const Divider(height: 1, color: C.line),
           ListTile(
             leading: const Icon(Icons.logout_rounded, color: C.accent),
@@ -91,7 +97,7 @@ class _ShellState extends State<Shell> {
               context.read<Session>().logout();
             },
           ),
-          const SizedBox(height: 8),
+          const SizedBox(height: 4),
         ]),
       ),
     );

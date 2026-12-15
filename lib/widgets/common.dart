@@ -151,22 +151,9 @@ class ChannelCard extends StatelessWidget {
         child: InkWell(
           onTap: onTap,
           child: Stack(
+            fit: StackFit.expand,
             children: [
-              Padding(
-                padding: EdgeInsets.fromLTRB(8 * k, 24 * k, 8 * k, 8 * k),
-                child: Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    Expanded(child: Center(child: ChannelLogo(channel: channel, height: (compact ? 30 : 40) * k))),
-                    SizedBox(height: 5 * k),
-                    Text(channel.name,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        textAlign: TextAlign.center,
-                        style: TextStyle(fontSize: (compact ? 11 : 11.5) * k, fontWeight: FontWeight.w500, color: const Color(0xFFEAEAEF))),
-                  ],
-                ),
-              ),
+              if (channel.useImage) ..._imageLayout(k) else _logoLayout(k),
               if (channel.isLive)
                 Positioned(
                   top: 7 * k,
@@ -188,6 +175,68 @@ class ChannelCard extends StatelessWidget {
         ),
       );
     });
+  }
+
+  double _titleSize(double k) => (compact ? 11 : 11.5) * k;
+
+  /// Text / emoji channels: logo in the middle, name underneath.
+  Widget _logoLayout(double k) => Padding(
+        padding: EdgeInsets.fromLTRB(8 * k, 24 * k, 8 * k, 8 * k),
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Expanded(child: Center(child: ChannelLogo(channel: channel, height: (compact ? 30 : 40) * k))),
+            SizedBox(height: 5 * k),
+            Text(channel.name,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                textAlign: TextAlign.center,
+                style: TextStyle(fontSize: _titleSize(k), fontWeight: FontWeight.w500, color: const Color(0xFFEAEAEF))),
+          ],
+        ),
+      );
+
+  /// Image channels: the picture is stretched to touch all four edges (nothing is cropped).
+  /// Upload images in the card's shape (about 0.86 wide : 1 tall, e.g. 516 x 600) so they
+  /// aren't distorted. A fade at the bottom keeps the name readable; falls back to the text layout.
+  List<Widget> _imageLayout(double k) {
+    return [
+      CachedNetworkImage(
+        imageUrl: channel.logoUrl!.trim(),
+        fit: BoxFit.fill,
+        fadeInDuration: const Duration(milliseconds: 150),
+        placeholder: (_, _) => const ColoredBox(color: MX.surface2),
+        errorWidget: (_, _, _) => _logoLayout(k),
+      ),
+      // Bottom fade for the name, light top shade for the badges.
+      const DecoratedBox(
+        decoration: BoxDecoration(
+          gradient: LinearGradient(
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            colors: [Color(0x40000000), Color(0x00000000), Color(0x00000000), Color(0xCC000000)],
+            stops: [0, 0.22, 0.68, 1],
+          ),
+        ),
+      ),
+        Positioned(
+          left: 7 * k,
+          right: 7 * k,
+          bottom: 6 * k,
+          child: Text(
+            channel.name,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            textAlign: TextAlign.center,
+            style: TextStyle(
+              fontSize: _titleSize(k),
+              fontWeight: FontWeight.w600,
+              color: Colors.white,
+              shadows: const [Shadow(color: Colors.black, blurRadius: 6)],
+            ),
+          ),
+        ),
+      ];
   }
 }
 

@@ -78,49 +78,51 @@ class _ChannelsScreenState extends State<ChannelsScreen> {
             child: InkWell(
               customBorder: const CircleBorder(),
               onTap: () => _focus.requestFocus(),
-              child: const Padding(padding: EdgeInsets.all(16), child: Icon(Icons.search, size: 32)),
+              child: const Padding(padding: EdgeInsets.all(10), child: Icon(Icons.search, size: 20)),
             ),
           ),
         ),
         Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 16),
+          padding: const EdgeInsets.symmetric(horizontal: 14),
           child: TextField(
             controller: _search,
             focusNode: _focus,
             onChanged: _onSearchChanged,
             textInputAction: TextInputAction.search,
-            style: const TextStyle(fontSize: 17),
+            style: const TextStyle(fontSize: 13.5),
             decoration: InputDecoration(
               hintText: 'Tafuta kituo...',
-              prefixIcon: const Icon(Icons.search, size: 28),
+              isDense: true,
+              contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+              prefixIcon: const Icon(Icons.search, size: 20),
               suffixIcon: _search.text.isEmpty
                   ? null
                   : IconButton(
-                      icon: const Icon(Icons.close),
+                      icon: const Icon(Icons.close, size: 18),
                       onPressed: () {
                         _search.clear();
                         _query();
                       },
                     ),
-              border: OutlineInputBorder(borderRadius: BorderRadius.circular(40), borderSide: const BorderSide(color: MX.border)),
-              enabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(40), borderSide: const BorderSide(color: MX.border)),
-              focusedBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(40), borderSide: const BorderSide(color: MX.orange)),
+              border: OutlineInputBorder(borderRadius: BorderRadius.circular(30), borderSide: const BorderSide(color: MX.border)),
+              enabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(30), borderSide: const BorderSide(color: MX.border)),
+              focusedBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(30), borderSide: const BorderSide(color: MX.orange)),
             ),
           ),
         ),
-        const SizedBox(height: 14),
+        const SizedBox(height: 10),
         SizedBox(
-          height: 48,
+          height: 36,
           child: ListView(
             scrollDirection: Axis.horizontal,
-            padding: const EdgeInsets.symmetric(horizontal: 14),
+            padding: const EdgeInsets.symmetric(horizontal: 12),
             children: [
               _chip('Zote', null),
               for (final c in s.categories) _chip(c.name, c.id),
             ],
           ),
         ),
-        const SizedBox(height: 8),
+        const SizedBox(height: 6),
         Expanded(
           child: _error != null
               ? ErrorView(message: _error!, onRetry: _query)
@@ -156,50 +158,52 @@ class _ChannelsScreenState extends State<ChannelsScreen> {
   Widget _chip(String label, String? id) {
     final sel = _category == id;
     return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 4),
+      padding: const EdgeInsets.symmetric(horizontal: 3),
       child: ChoiceChip(
         label: Text(label),
         selected: sel,
         showCheckmark: false,
+        materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        visualDensity: VisualDensity.compact,
         onSelected: (_) {
           setState(() => _category = id);
           _query();
         },
-        labelStyle: TextStyle(fontSize: 16, fontWeight: FontWeight.w500, color: Colors.white),
+        labelStyle: TextStyle(fontSize: 12.5, fontWeight: sel ? FontWeight.w600 : FontWeight.w500, color: Colors.white),
         selectedColor: MX.orange,
         backgroundColor: MX.surface2,
         side: BorderSide(color: sel ? MX.orange : MX.border),
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(30)),
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
       ),
     );
   }
 
   Widget _moreBanner(AppState s) {
     return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 0, 16, 20),
+      padding: const EdgeInsets.fromLTRB(12, 0, 12, 18),
       child: Material(
         color: MX.orange,
-        borderRadius: BorderRadius.circular(18),
+        borderRadius: BorderRadius.circular(14),
         child: InkWell(
-          borderRadius: BorderRadius.circular(18),
+          borderRadius: BorderRadius.circular(14),
           onTap: () => s.isSubscribed ? showSnack(context, 'Vituo vipya vinaongezwa kila wiki!') : s.goToPayments(),
           child: Padding(
-            padding: const EdgeInsets.all(14),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
             child: Row(children: [
               Container(
-                padding: const EdgeInsets.all(12),
-                decoration: BoxDecoration(color: const Color(0x66000000), borderRadius: BorderRadius.circular(12)),
-                child: const Icon(Icons.live_tv_rounded, size: 30),
+                padding: const EdgeInsets.all(8),
+                decoration: BoxDecoration(color: const Color(0x55000000), borderRadius: BorderRadius.circular(10)),
+                child: const Icon(Icons.live_tv_rounded, size: 20),
               ),
-              const SizedBox(width: 14),
+              const SizedBox(width: 10),
               Expanded(
                 child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                  Text(s.config.moreChannelsTitle, style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w500)),
-                  Text(s.config.moreChannelsSubtitle, style: const TextStyle(fontSize: 15)),
+                  Text(s.config.moreChannelsTitle, style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600)),
+                  Text(s.config.moreChannelsSubtitle, style: const TextStyle(fontSize: 11.5, color: Color(0xEEFFFFFF))),
                 ]),
               ),
-              const Icon(Icons.chevron_right, size: 34),
+              const Icon(Icons.chevron_right, size: 22),
             ]),
           ),
         ),

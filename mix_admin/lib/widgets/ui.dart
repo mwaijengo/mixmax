@@ -269,32 +269,58 @@ Future<bool> confirmDialog(BuildContext context, {required String title, require
 
 /// Makes the admin type a word (e.g. DELETE) before a destructive bulk action.
 Future<bool> confirmTyped(BuildContext context, {required String title, required String message, String word = 'DELETE'}) async {
-  final c = TextEditingController();
-  final r = await showDialog<bool>(
-    context: context,
-    builder: (ctx) => StatefulBuilder(
-      builder: (ctx, set) => AlertDialog(
-        backgroundColor: C.surface,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-        title: Text(title, style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w600)),
-        content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Text(message, style: const TextStyle(color: C.dim)),
-          const SizedBox(height: 14),
-          TextField(controller: c, autofocus: true, onChanged: (_) => set(() {}), decoration: InputDecoration(hintText: 'Type $word to confirm')),
-        ]),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel', style: TextStyle(color: C.dim))),
-          FilledButton(
-            onPressed: c.text.trim() == word ? () => Navigator.pop(ctx, true) : null,
-            style: FilledButton.styleFrom(backgroundColor: C.bad, minimumSize: const Size(0, 42)),
-            child: const Text('Delete'),
-          ),
-        ],
-      ),
-    ),
-  );
-  c.dispose();
+  final r = await showDialog<bool>(context: context, builder: (_) => _TypedConfirm(title: title, message: message, word: word));
   return r ?? false;
+}
+
+/// Owns its text controller so it's disposed only after the dialog has fully closed
+/// (disposing it right after showDialog returns crashed Cancel).
+class _TypedConfirm extends StatefulWidget {
+  const _TypedConfirm({required this.title, required this.message, required this.word});
+  final String title, message, word;
+  @override
+  State<_TypedConfirm> createState() => _TypedConfirmState();
+}
+
+class _TypedConfirmState extends State<_TypedConfirm> {
+  final _c = TextEditingController();
+
+  @override
+  void dispose() {
+    _c.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final ok = _c.text.trim() == widget.word;
+    return AlertDialog(
+      backgroundColor: C.surface,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+      title: Text(widget.title, style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w600)),
+      content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Text(widget.message, style: const TextStyle(color: C.dim)),
+        const SizedBox(height: 14),
+        TextField(
+          controller: _c,
+          autofocus: true,
+          onChanged: (_) => setState(() {}),
+          onSubmitted: (_) {
+            if (ok) Navigator.pop(context, true);
+          },
+          decoration: InputDecoration(hintText: 'Type ${widget.word} to confirm'),
+        ),
+      ]),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Cancel', style: TextStyle(color: C.dim))),
+        FilledButton(
+          onPressed: ok ? () => Navigator.pop(context, true) : null,
+          style: FilledButton.styleFrom(backgroundColor: C.bad, minimumSize: const Size(0, 42)),
+          child: const Text('Delete'),
+        ),
+      ],
+    );
+  }
 }
 
 /// Dialog on wide screens, bottom sheet on phones.

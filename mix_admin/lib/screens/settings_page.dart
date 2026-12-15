@@ -38,11 +38,7 @@ const _groups = [
     _Setting('moreChannelsTitle', 'More channels title'),
     _Setting('moreChannelsSubtitle', 'More channels subtitle'),
   ]),
-  _Group('About & legal', Icons.info_outline_rounded, [
-    _Setting('aboutText', 'About text', multiline: true),
-    _Setting('termsUrl', 'Terms link', hint: 'https://…'),
-    _Setting('privacyUrl', 'Privacy link', hint: 'https://…'),
-  ]),
+  // About text and legal links moved to the About page (remote_settings_pages.dart).
 ];
 
 class SettingsPage extends StatefulWidget {

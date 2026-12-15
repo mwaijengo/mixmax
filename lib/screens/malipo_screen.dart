@@ -10,6 +10,7 @@ import '../core/theme.dart';
 import '../models/models.dart';
 import '../state/app_state.dart';
 import '../widgets/common.dart';
+import '../widgets/spotlight_tour.dart';
 
 class MalipoScreen extends StatefulWidget {
   const MalipoScreen({super.key});
@@ -24,10 +25,20 @@ class _MalipoScreenState extends State<MalipoScreen> {
   final _phone = TextEditingController();
   bool _submitting = false;
 
+  // Targets for the first-time payment guide.
+  final _kPlans = GlobalKey();
+  final _kNetworks = GlobalKey();
+  final _kName = GlobalKey();
+  final _kPhone = GlobalKey();
+  final _kPay = GlobalKey();
+  bool _guideRunning = false;
+  late final AppState _app = context.read<AppState>();
+
   @override
   void initState() {
     super.initState();
     final s = context.read<AppState>();
+    _app.payGuideRequest.addListener(_onGuideRequest);
     _name.text = s.user?.name ?? '';
     _phone.text = s.user?.localPhone ?? '';
     _network = _guessNetwork(_phone.text);
@@ -37,8 +48,70 @@ class _MalipoScreenState extends State<MalipoScreen> {
 
   PaymentSettings get _ps => context.read<AppState>().config.payments;
 
+  void _onGuideRequest() {
+    // Wait for the tab switch and layout, then run it.
+    Future.delayed(const Duration(milliseconds: 450), () {
+      if (mounted) runGuide();
+    });
+  }
+
+  /// Step-by-step payment guide (first locked channel for new users, or "Jinsi ya Kulipia").
+  Future<void> runGuide() async {
+    if (_guideRunning) return;
+    final s = context.read<AppState>();
+    final ps = s.config.payments;
+    _guideRunning = true;
+    final nets = ps.networks.map((n) => n.name).toList();
+    final netText = nets.isEmpty ? 'mtandao wako' : (nets.length == 1 ? nets.first : '${nets.take(nets.length - 1).join(', ')} au ${nets.last}');
+    await showSpotlightTour(context, [
+      const TourStep(
+        icon: Icons.waving_hand_rounded,
+        title: 'Karibu MixMax!',
+        text: 'Kituo ulichochagua ni cha Premium. Nitakuonyesha jinsi ya kufungua vituo vyote kwa hatua 5 rahisi. Inachukua chini ya dakika moja.',
+      ),
+      TourStep(
+        target: _kPlans,
+        icon: Icons.workspace_premium_rounded,
+        title: 'Chagua kifurushi',
+        text: 'Gusa kifurushi unachotaka: wiki, mwezi au zaidi. Kifurushi kikubwa kinakupa muda zaidi kwa bei nafuu.',
+      ),
+      TourStep(
+        target: _kNetworks,
+        icon: Icons.account_balance_wallet_rounded,
+        title: 'Chagua mtandao wa malipo',
+        text: 'Chagua mtandao utakaolipia: $netText.',
+      ),
+      TourStep(
+        target: _kName,
+        icon: Icons.person_rounded,
+        title: 'Andika jina lako',
+        text: 'Weka jina lako ili tukutambue kwa urahisi ukihitaji msaada.',
+      ),
+      TourStep(
+        target: _kPhone,
+        icon: Icons.phone_iphone_rounded,
+        title: 'Namba ya simu yenye pesa',
+        text: 'Andika namba itakayolipa, mfano 0754 123 456. Mtandao utachaguliwa wenyewe kulingana na namba.',
+      ),
+      TourStep(
+        target: _kPay,
+        icon: Icons.payment_rounded,
+        title: 'Bonyeza Lipa Sasa',
+        text: 'Utapokea ujumbe wa malipo kwenye simu yako. Weka PIN yako kuthibitisha, kisha subiri sekunde chache.',
+      ),
+      const TourStep(
+        icon: Icons.celebration_rounded,
+        title: 'Ndiyo hivyo!',
+        text: 'Malipo yakikamilika, vituo vyote vinafunguka papo hapo. Furahia mpira live, tamthilia na burudani bila kikomo!',
+      ),
+    ]);
+    _guideRunning = false;
+    await s.markPayGuideDone(); // shown once, whether finished or skipped
+  }
+
   @override
   void dispose() {
+    _app.payGuideRequest.removeListener(_onGuideRequest);
     _name.dispose();
     _phone.dispose();
     super.dispose();
@@ -140,6 +213,7 @@ class _MalipoScreenState extends State<MalipoScreen> {
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: 14),
           child: GridView.count(
+            key: _kPlans,
             crossAxisCount: 2,
             mainAxisSpacing: 10,
             crossAxisSpacing: 10,
@@ -152,7 +226,7 @@ class _MalipoScreenState extends State<MalipoScreen> {
         _sectionTitle('Mitandao Inayokubaliwa'),
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: 14),
-          child: Row(children: [
+          child: Row(key: _kNetworks, children: [
             for (var i = 0; i < networks.length; i++) ...[
               if (i > 0) const SizedBox(width: 8),
               Expanded(child: NetworkTile(id: networks[i].id, label: networks[i].name, selected: _network == networks[i].id, onTap: () => setState(() => _network = networks[i].id))),
@@ -163,12 +237,16 @@ class _MalipoScreenState extends State<MalipoScreen> {
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: 14),
           child: Column(children: [
-            _field(_name, Icons.person_outline, 'Jina la Mtumiaji', 'Andika jina lako', TextInputType.name),
+            KeyedSubtree(key: _kName, child: _field(_name, Icons.person_outline, 'Jina la Mtumiaji', 'Andika jina lako', TextInputType.name)),
             const SizedBox(height: 10),
-            _field(_phone, Icons.phone_outlined, 'Namba ya Malipo', 'Andika namba yenye fedha', TextInputType.phone,
-                onChanged: (v) => setState(() => _network = _guessNetwork(v))),
+            KeyedSubtree(
+              key: _kPhone,
+              child: _field(_phone, Icons.phone_outlined, 'Namba ya Malipo', 'Andika namba yenye fedha', TextInputType.phone,
+                  onChanged: (v) => setState(() => _network = _guessNetwork(v))),
+            ),
             const SizedBox(height: 14),
             SizedBox(
+              key: _kPay,
               width: double.infinity,
               height: 48,
               child: ElevatedButton.icon(
@@ -180,6 +258,12 @@ class _MalipoScreenState extends State<MalipoScreen> {
               ),
             ),
             const SizedBox(height: 10),
+            TextButton.icon(
+              onPressed: runGuide,
+              style: TextButton.styleFrom(foregroundColor: MX.orange),
+              icon: const Icon(Icons.help_outline_rounded, size: 18),
+              label: const Text('Jinsi ya Kulipia (hatua kwa hatua)', style: TextStyle(fontWeight: FontWeight.w600)),
+            ),
             Row(mainAxisAlignment: MainAxisAlignment.center, children: [
               const Icon(Icons.lock, color: MX.gold, size: 14),
               const SizedBox(width: 5),
@@ -397,22 +481,30 @@ class _PaymentWaitDialogState extends State<_PaymentWaitDialog> {
     super.dispose();
   }
 
+  bool _closed = false;
+
+  /// Closes once: a status check still in flight when the user taps Funga (or Back) must not
+  /// close a second time, which would also close the payment screen behind the dialog.
+  void _close(Payment p) {
+    if (_closed || !mounted) return;
+    _closed = true;
+    _poll?.cancel();
+    Navigator.of(context).pop(p);
+  }
+
   Future<void> _check() async {
+    if (_closed) return;
     _elapsed += _ps.pollSeconds;
     try {
       final p = await context.read<AppState>().paymentStatus(_p.reference);
-      if (!mounted) return;
+      if (!mounted || _closed) return;
       setState(() => _p = p);
       if (!p.isPending) {
-        _poll?.cancel();
-        Navigator.of(context).pop(p);
+        _close(p);
         return;
       }
     } catch (_) {/* transient network error: keep polling */}
-    if (_elapsed >= _ps.waitSeconds && mounted) {
-      _poll?.cancel();
-      Navigator.of(context).pop(_p);
-    }
+    if (_elapsed >= _ps.waitSeconds) _close(_p);
   }
 
   @override
@@ -420,6 +512,10 @@ class _PaymentWaitDialogState extends State<_PaymentWaitDialog> {
     final net = _ps.nameOf(_p.network);
     return PopScope(
       canPop: false,
+      // Android Back = Funga (payment keeps going; the app tells the user it's still pending).
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) _close(_p);
+      },
       child: AlertDialog(
         backgroundColor: MX.surface,
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
@@ -439,10 +535,7 @@ class _PaymentWaitDialogState extends State<_PaymentWaitDialog> {
         ]),
         actions: [
           TextButton(
-            onPressed: () {
-              _poll?.cancel();
-              Navigator.of(context).pop(_p);
-            },
+            onPressed: () => _close(_p),
             child: const Text('Funga', style: TextStyle(color: MX.textDim)),
           ),
         ],

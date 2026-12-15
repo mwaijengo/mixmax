@@ -51,11 +51,11 @@ class _Root extends StatelessWidget {
     return Scaffold(
       body: Center(
         child: Column(mainAxisSize: MainAxisSize.min, children: [
-          const Icon(Icons.play_arrow_rounded, color: MX.orange, size: 96),
-          const MixMaxLogo(size: 54),
-          const SizedBox(height: 6),
-          const Text('Burudani Isiyoisha', style: TextStyle(fontSize: 18, color: MX.textDim)),
-          const SizedBox(height: 40),
+          const Icon(Icons.play_arrow_rounded, color: MX.orange, size: 60),
+          const MixMaxLogo(size: 36),
+          const SizedBox(height: 4),
+          const Text('Burudani Isiyoisha', style: TextStyle(fontSize: 14, color: MX.textDim)),
+          const SizedBox(height: 28),
           if (s.error != null && !s.loading) ...[
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 32),

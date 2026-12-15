@@ -102,7 +102,7 @@ class _BottomBar extends StatelessWidget {
       child: SafeArea(
         top: false,
         child: SizedBox(
-          height: 74,
+          height: 60,
           child: Row(children: [
             for (var i = 0; i < items.length; i++)
               Expanded(
@@ -110,15 +110,23 @@ class _BottomBar extends StatelessWidget {
                   onTap: () => onTap(i),
                   child: Stack(alignment: Alignment.center, children: [
                     Column(mainAxisAlignment: MainAxisAlignment.center, children: [
-                      Icon(i == index ? items[i].$1 : items[i].$2, size: 32, color: i == index ? MX.orange : Colors.white),
-                      const SizedBox(height: 2),
-                      Text(items[i].$3,
-                          style: TextStyle(fontSize: 14, fontWeight: FontWeight.w400, color: i == index ? MX.orange : Colors.white)),
+                      Icon(i == index ? items[i].$1 : items[i].$2, size: 22, color: i == index ? MX.orange : MX.textDim),
+                      const SizedBox(height: 3),
+                      Text(
+                        items[i].$3,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: i == index ? FontWeight.w600 : FontWeight.w400,
+                          color: i == index ? MX.orange : MX.textDim,
+                        ),
+                      ),
                     ]),
                     if (i == index)
                       Positioned(
-                        bottom: 2,
-                        child: Container(width: 72, height: 4, decoration: BoxDecoration(color: MX.orange, borderRadius: BorderRadius.circular(3))),
+                        top: 0,
+                        child: Container(width: 28, height: 2.5, decoration: BoxDecoration(color: MX.orange, borderRadius: BorderRadius.circular(2))),
                       ),
                   ]),
                 ),

@@ -20,6 +20,8 @@ Future<void> openChannel(BuildContext context, Channel channel) async {
     return showPaywall(context, channel);
   }
   // DRM channels only play inside MixMax: outside players can't get the keys.
+  // Start fetching the stream now, while the player screen animates in.
+  state.prefetchStream(channel.id);
   // The admin can switch outside players off for everyone (Player settings).
   if (state.playerMode == PlayerMode.external && !channel.hasDrm && state.config.player.allowExternal) {
     try {
@@ -30,7 +32,10 @@ Future<void> openChannel(BuildContext context, Channel channel) async {
         await Navigator.of(context).push(MaterialPageRoute(builder: (_) => PlayerScreen(channel: channel)));
         return;
       }
-      final ok = await launchExternalPlayer(stream.url, channel.name);
+      // YouTube links open in the YouTube app, not a video player.
+      final ok = stream.isYouTube
+          ? await launchUrl(Uri.parse(stream.url), mode: LaunchMode.externalApplication)
+          : await launchExternalPlayer(stream.url, channel.name);
       if (!ok && context.mounted) showSnack(context, 'Hakuna player ya nje iliyopatikana. Badilisha kwenye Settings.');
     } on ApiException catch (e) {
       if (!context.mounted) return;
@@ -81,15 +86,17 @@ Future<void> showPaywall(BuildContext context, Channel? channel) {
           const SizedBox(height: 18),
           SizedBox(
             width: double.infinity,
-            child: ElevatedButton(
+            child: ElevatedButton.icon(
               onPressed: () {
                 final state = context.read<AppState>();
                 final nav = Navigator.of(context);
                 Navigator.of(ctx).pop();
                 nav.popUntil((r) => r.isFirst);
-                state.goToPayments();
+                // New users get the step-by-step guide on the payment screen.
+                state.isNewForPayGuide ? state.startPayGuide() : state.goToPayments();
               },
-              child: const Text('Chagua Kifurushi'),
+              icon: Icon(context.read<AppState>().isNewForPayGuide ? Icons.school_rounded : Icons.workspace_premium_rounded, size: 19),
+              label: Text(context.read<AppState>().isNewForPayGuide ? 'Nionyeshe Jinsi ya Kufungua' : 'Chagua Kifurushi'),
             ),
           ),
         ]),

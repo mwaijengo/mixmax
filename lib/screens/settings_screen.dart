@@ -9,6 +9,8 @@ import '../core/format.dart';
 import '../core/theme.dart';
 import '../models/models.dart';
 import '../state/app_state.dart';
+import '../widgets/account_card.dart';
+import 'about_screen.dart';
 import '../widgets/common.dart';
 
 class SettingsScreen extends StatelessWidget {
@@ -21,12 +23,20 @@ class SettingsScreen extends StatelessWidget {
       bottom: false,
       child: ListView(padding: const EdgeInsets.fromLTRB(14, 0, 14, 20), children: [
         _header(),
-        _subscriptionCard(context, s),
+        AccountCard(
+          user: s.user,
+          subscription: s.subscription,
+          deviceId: s.deviceId,
+          onPay: () => s.goToPayments(),
+          onDetails: () => _showDetails(context, s),
+          onEditName: () => _changeName(context, s),
+          onEditPhone: () => _changePhone(context, s),
+        ),
         const SizedBox(height: 12),
         _Tile(
           leading: _circleIcon(Icons.play_arrow_rounded),
           title: 'Set Player',
-          subtitle: s.playerMode == PlayerMode.internal ? 'MixMax Player (ndani ya app)' : 'Player ya nje (VLC, MX...)',
+          subtitle: s.playerChoiceLabel,
           trailing: const Icon(Icons.chevron_right, size: 18, color: MX.textDim),
           onTap: () => _choosePlayer(context, s),
         ),
@@ -134,45 +144,6 @@ class SettingsScreen extends StatelessWidget {
         child: Icon(i, size: 20, color: color),
       );
 
-  Widget _subscriptionCard(BuildContext context, AppState s) {
-    final sub = s.subscription;
-    return Container(
-      padding: const EdgeInsets.fromLTRB(12, 12, 10, 12),
-      decoration: BoxDecoration(
-        color: MX.surface,
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: MX.orange.withAlpha(180), width: 1.5),
-      ),
-      child: Row(children: [
-        const Icon(Icons.workspace_premium_rounded, color: MX.gold, size: 28),
-        const SizedBox(width: 10),
-        Expanded(
-          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            const Text('Hali ya Akaunti', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w500, color: MX.textDim)),
-            FittedBox(
-              fit: BoxFit.scaleDown,
-              child: Text(sub?.planName ?? 'Hakuna kifurushi', style: const TextStyle(fontSize: 15.5, fontWeight: FontWeight.w600, color: MX.gold)),
-            ),
-            FittedBox(
-              fit: BoxFit.scaleDown,
-              child: Text(
-                sub == null ? 'Lipia upate vituo vyote' : 'Muda unaoisha: ${Fmt.date(sub.expiresAt)}',
-                style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w400, color: MX.textDim),
-              ),
-            ),
-          ]),
-        ),
-        Container(width: 1, height: 42, color: MX.border, margin: const EdgeInsets.symmetric(horizontal: 8)),
-        ElevatedButton.icon(
-          onPressed: () => sub == null ? s.goToPayments() : _showDetails(context, s),
-          icon: const Icon(Icons.calendar_month_rounded, size: 15),
-          label: Text(sub == null ? 'Lipia Sasa' : 'Maelezo', style: const TextStyle(fontSize: 12)),
-          style: ElevatedButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10), minimumSize: Size.zero),
-        ),
-      ]),
-    );
-  }
-
   void _showDetails(BuildContext context, AppState s) {
     final sub = s.subscription!;
     final history = s.paymentHistory();
@@ -237,28 +208,40 @@ class SettingsScreen extends StatelessWidget {
       );
 
   void _choosePlayer(BuildContext context, AppState s) {
+    final current = s.playerMode == PlayerMode.external ? 'external' : s.playerEngine;
+    const options = [
+      ('auto', Icons.auto_awesome_rounded, 'Auto (Inapendekezwa)',
+          'Huchagua player bora kwa kila kituo, na hubadilisha yenyewe kama moja ikikwama'),
+      ('exo', Icons.bolt_rounded, 'ExoPlayer', 'Kasi zaidi: ubora wa picha HD/SD na vituo vyenye DRM'),
+      ('webview', Icons.language_rounded, 'Web Player', 'Injini ya kivinjari: nzuri kwa vituo vinavyokataa player nyingine'),
+      ('basic', Icons.play_circle_outline_rounded, 'Player Rahisi', 'Nyepesi, kwa simu za zamani au mtandao dhaifu'),
+      ('external', Icons.open_in_new_rounded, 'Player ya Nje', 'Fungua vituo kwa VLC, MX Player au nyingine'),
+    ];
+    final allowExternal = s.config.player.allowExternal;
     showModalBottomSheet(
       context: context,
+      isScrollControlled: true,
       builder: (ctx) => SafeArea(
         child: Column(mainAxisSize: MainAxisSize.min, children: [
+          const SizedBox(height: 4),
           const Text('Chagua Player', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
-          const SizedBox(height: 6),
-          for (final m in PlayerMode.values)
-            ListTile(
-              leading: Icon(s.playerMode == m ? Icons.radio_button_checked : Icons.radio_button_off, color: MX.orange, size: 20),
-              title: Text(m == PlayerMode.internal ? 'MixMax Player' : 'Player ya Nje',
-                  style: const TextStyle(fontSize: 14.5, fontWeight: FontWeight.w500)),
-              subtitle: Text(
-                m == PlayerMode.internal
-                    ? 'Inapendekezwa: kufuli, ubora wa picha na alama za mechi'
-                    : 'Fungua vituo kwa VLC, MX Player au nyingine',
-                style: const TextStyle(fontSize: 12, color: MX.textDim),
+          const Padding(
+            padding: EdgeInsets.fromLTRB(24, 4, 24, 6),
+            child: Text('Ukichagua player moja, nyingine zitatumika yenyewe kama ikishindwa kucheza kituo.',
+                textAlign: TextAlign.center, style: TextStyle(fontSize: 12, color: MX.textDim)),
+          ),
+          for (final (id, icon, title, sub) in options)
+            if (id != 'external' || allowExternal)
+              ListTile(
+                leading: Icon(icon, color: current == id ? MX.orange : MX.textDim),
+                title: Text(title, style: const TextStyle(fontSize: 14.5, fontWeight: FontWeight.w500)),
+                subtitle: Text(sub, style: const TextStyle(fontSize: 12, color: MX.textDim)),
+                trailing: Icon(current == id ? Icons.radio_button_checked : Icons.radio_button_off, color: MX.orange, size: 20),
+                onTap: () {
+                  s.setPlayerChoice(id);
+                  Navigator.pop(ctx);
+                },
               ),
-              onTap: () {
-                s.setPlayerMode(m);
-                Navigator.pop(ctx);
-              },
-            ),
           const SizedBox(height: 10),
         ]),
       ),
@@ -291,27 +274,39 @@ class SettingsScreen extends StatelessWidget {
     );
   }
 
-  Future<void> _changePhone(BuildContext context, AppState s) async {
-    final c = TextEditingController(text: s.user?.localPhone ?? '');
+  Future<void> _changeName(BuildContext context, AppState s) async {
     final value = await showDialog<String>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: MX.surface,
-        title: const Text('Namba ya Malipo'),
-        content: TextField(
-          controller: c,
-          autofocus: true,
-          keyboardType: TextInputType.phone,
-          inputFormatters: [FilteringTextInputFormatter.allow(RegExp(r'[0-9+ ]'))],
-          decoration: const InputDecoration(hintText: '0754123456', prefixIcon: Icon(Icons.phone)),
-        ),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Ghairi', style: TextStyle(color: MX.textDim))),
-          TextButton(onPressed: () => Navigator.pop(ctx, c.text), child: const Text('Hifadhi', style: TextStyle(color: MX.orange))),
-        ],
+      builder: (_) => _TextPrompt(
+        title: 'Jina Lako',
+        initial: s.user?.name ?? '',
+        hint: 'Mfano: Juma Ali',
+        icon: Icons.person_rounded,
+        maxLength: 40,
+        capitalization: TextCapitalization.words,
       ),
     );
-    c.dispose();
+    if (value == null || !context.mounted) return;
+    try {
+      await s.updateProfile(name: value.trim());
+      if (context.mounted) showSnack(context, 'Jina limehifadhiwa');
+    } on ApiException catch (e) {
+      if (context.mounted) showSnack(context, e.message);
+    }
+  }
+
+  Future<void> _changePhone(BuildContext context, AppState s) async {
+    final value = await showDialog<String>(
+      context: context,
+      builder: (_) => _TextPrompt(
+        title: 'Namba ya Malipo',
+        initial: s.user?.localPhone ?? '',
+        hint: '0754123456',
+        icon: Icons.phone,
+        keyboard: TextInputType.phone,
+        formatters: [FilteringTextInputFormatter.allow(RegExp(r'[0-9+ ]'))],
+      ),
+    );
     if (value == null || !context.mounted) return;
     try {
       await s.updateProfile(phone: value);
@@ -419,49 +414,56 @@ class _Tile extends StatelessWidget {
   }
 }
 
-class AboutScreen extends StatelessWidget {
-  const AboutScreen({super.key});
+/// One-field dialog that owns its text controller, so it's only disposed after the dialog has
+/// fully closed (disposing it right after showDialog returns crashes the closing animation).
+class _TextPrompt extends StatefulWidget {
+  const _TextPrompt({
+    required this.title,
+    required this.initial,
+    required this.hint,
+    required this.icon,
+    this.keyboard,
+    this.formatters,
+    this.maxLength,
+    this.capitalization = TextCapitalization.none,
+  });
+  final String title, initial, hint;
+  final IconData icon;
+  final TextInputType? keyboard;
+  final List<TextInputFormatter>? formatters;
+  final int? maxLength;
+  final TextCapitalization capitalization;
+
   @override
-  Widget build(BuildContext context) {
-    final s = context.read<AppState>();
-    return Scaffold(
-      appBar: AppBar(title: const Text('Kuhusu MixMax')),
-      body: ListView(padding: const EdgeInsets.all(20), children: [
-        const Center(child: MixMaxLogo(size: 36)),
-        const SizedBox(height: 4),
-        const Center(child: Text('Burudani Isiyoisha', style: TextStyle(fontSize: 13.5, color: MX.textDim))),
-        const SizedBox(height: 8),
-        FutureBuilder<PackageInfo>(
-          future: PackageInfo.fromPlatform(),
-          builder: (_, snap) => Center(
-            child: Text(snap.hasData ? 'Toleo ${snap.data!.version} (${snap.data!.buildNumber})' : '',
-                style: const TextStyle(fontSize: 12.5, color: MX.textDim)),
-          ),
-        ),
-        const SizedBox(height: 18),
-        Text(s.config.aboutText, style: const TextStyle(fontSize: 14, height: 1.5)),
-        const SizedBox(height: 18),
-        if (s.config.termsUrl.isNotEmpty)
-          ListTile(
-            leading: const Icon(Icons.description_outlined, color: MX.orange, size: 20),
-            title: const Text('Vigezo na Masharti', style: TextStyle(fontSize: 14)),
-            trailing: const Icon(Icons.open_in_new, size: 18),
-            onTap: () => _open(context, Uri.parse(s.config.termsUrl)),
-          ),
-        if (s.config.privacyUrl.isNotEmpty)
-          ListTile(
-            leading: const Icon(Icons.privacy_tip_outlined, color: MX.orange, size: 20),
-            title: const Text('Sera ya Faragha', style: TextStyle(fontSize: 14)),
-            trailing: const Icon(Icons.open_in_new, size: 18),
-            onTap: () => _open(context, Uri.parse(s.config.privacyUrl)),
-          ),
-        if (s.user != null)
-          ListTile(
-            leading: const Icon(Icons.badge_outlined, color: MX.orange, size: 20),
-            title: const Text('Namba ya Mteja', style: TextStyle(fontSize: 14)),
-            subtitle: Text('MX-${s.user!.id.toString().padLeft(6, '0')}', style: const TextStyle(fontSize: 12.5)),
-          ),
-      ]),
-    );
+  State<_TextPrompt> createState() => _TextPromptState();
+}
+
+class _TextPromptState extends State<_TextPrompt> {
+  late final _c = TextEditingController(text: widget.initial);
+
+  @override
+  void dispose() {
+    _c.dispose();
+    super.dispose();
   }
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+        backgroundColor: MX.surface,
+        title: Text(widget.title),
+        content: TextField(
+          controller: _c,
+          autofocus: true,
+          keyboardType: widget.keyboard,
+          inputFormatters: widget.formatters,
+          maxLength: widget.maxLength,
+          textCapitalization: widget.capitalization,
+          decoration: InputDecoration(hintText: widget.hint, prefixIcon: Icon(widget.icon)),
+          onSubmitted: (v) => Navigator.pop(context, v),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context), child: const Text('Ghairi', style: TextStyle(color: MX.textDim))),
+          TextButton(onPressed: () => Navigator.pop(context, _c.text), child: const Text('Hifadhi', style: TextStyle(color: MX.orange))),
+        ],
+      );
 }

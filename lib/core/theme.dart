@@ -13,12 +13,12 @@ class MX {
   static const gold = Color(0xFFFFC928);
   static const danger = Color(0xFFD71920);
 
-  static const radius = 18.0;
+  static const radius = 14.0;
 
   static BoxDecoration card({bool highlighted = false}) => BoxDecoration(
         color: surface,
         borderRadius: BorderRadius.circular(radius),
-        border: Border.all(color: highlighted ? orange : border, width: highlighted ? 2 : 1),
+        border: Border.all(color: highlighted ? orange : border, width: highlighted ? 1.5 : 1),
       );
 
   static ThemeData theme() {
@@ -35,25 +35,25 @@ class MX {
         backgroundColor: bg,
         elevation: 0,
         centerTitle: false,
-        titleTextStyle: TextStyle(fontSize: 20, fontWeight: FontWeight.w500, color: Colors.white),
+        titleTextStyle: TextStyle(fontSize: 17, fontWeight: FontWeight.w600, color: Colors.white),
       ),
       textTheme: base.textTheme.apply(bodyColor: text, displayColor: text),
       inputDecorationTheme: InputDecorationTheme(
         filled: true,
         fillColor: surface,
-        hintStyle: const TextStyle(color: textDim),
-        contentPadding: const EdgeInsets.symmetric(horizontal: 18, vertical: 16),
-        border: OutlineInputBorder(borderRadius: BorderRadius.circular(16), borderSide: const BorderSide(color: border)),
-        enabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(16), borderSide: const BorderSide(color: border)),
-        focusedBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(16), borderSide: const BorderSide(color: orange, width: 1.5)),
+        hintStyle: const TextStyle(color: textDim, fontSize: 13.5),
+        contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+        border: OutlineInputBorder(borderRadius: BorderRadius.circular(14), borderSide: const BorderSide(color: border)),
+        enabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(14), borderSide: const BorderSide(color: border)),
+        focusedBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(14), borderSide: const BorderSide(color: orange, width: 1.5)),
       ),
       elevatedButtonTheme: ElevatedButtonThemeData(
         style: ElevatedButton.styleFrom(
           backgroundColor: orange,
           foregroundColor: Colors.white,
-          textStyle: const TextStyle(fontWeight: FontWeight.w500, fontSize: 16),
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-          padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 14),
+          textStyle: const TextStyle(fontWeight: FontWeight.w600, fontSize: 14),
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+          padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
         ),
       ),
       snackBarTheme: const SnackBarThemeData(behavior: SnackBarBehavior.floating, backgroundColor: surface2, contentTextStyle: TextStyle(color: Colors.white)),

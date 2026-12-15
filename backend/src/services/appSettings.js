@@ -6,14 +6,18 @@
 const db = require('../db');
 const config = require('../config');
 
+const ENGINES = ['auto', 'exo', 'webview', 'basic'];
+const LINK_ICONS = ['link', 'web', 'whatsapp', 'facebook', 'instagram', 'x', 'youtube', 'tiktok', 'telegram',
+  'email', 'phone', 'document', 'privacy', 'help', 'star'];
+
 const DEFAULTS = {
   player: {
-    engine: 'exo',             // exo (ExoPlayer: quality switching, DRM) | basic (Flutter's built-in player)
-    fallbackEngine: true,      // if the chosen engine fails, try the other one before showing an error
+    engine: 'auto',            // auto (best for each link type) | exo (ExoPlayer) | webview (Shaka in a WebView) | basic
+    fallbackEngine: true,      // if an engine fails, switch straight to the next one before showing an error
     userAgent: 'MixMax/1.0 (Android)',
-    retries: 3,                // reconnect attempts per engine
+    retries: 3,                // rounds through all engines after every engine failed
     retryDelaySeconds: 2,      // grows: 2s, 4s, 6s ...
-    startTimeoutSeconds: 25,   // no picture within this time counts as a failure
+    startTimeoutSeconds: 15,   // no picture within this time counts as a failure (then the next engine)
     liveStream: true,
     minBufferMs: 15000,
     maxBufferMs: 50000,
@@ -45,6 +49,15 @@ const DEFAULTS = {
   },
 };
 
+// "Kuhusu MixMax" page: written in the admin, shown in Settings > Kuhusu MixMax.
+DEFAULTS.about = {
+  tagline: 'Burudani Isiyoisha',
+  intro: '',                   // main paragraph at the top
+  sections: [],                // [{ title, body }]; body: paragraphs, "- " lines become bullets
+  links: [],                   // [{ label, url, icon }]; url: https://, mailto:, tel:
+  footer: '',                  // small text at the bottom, e.g. "© 2026 MixMax. Haki zote zimehifadhiwa."
+};
+
 const NUM_LIMITS = {
   player: {
     retries: [0, 10], retryDelaySeconds: [0, 30], startTimeoutSeconds: [5, 120], mediumMaxHeight: [144, 2160],
@@ -64,10 +77,30 @@ function read(key) {
   }
 }
 
+function hasRow(key) {
+  return !!db.prepare('SELECT 1 FROM app_config WHERE key = ?').get(key);
+}
+
+function legacyString(key) {
+  const row = db.prepare('SELECT value FROM app_config WHERE key = ?').get(key);
+  if (!row) return '';
+  try { const v = JSON.parse(row.value); return typeof v === 'string' ? v : ''; } catch { return ''; }
+}
+
+/** Until the admin saves the About page, build it from the old aboutText / termsUrl / privacyUrl. */
+function legacyAbout() {
+  const links = [];
+  const terms = legacyString('termsUrl');
+  const privacy = legacyString('privacyUrl');
+  if (terms) links.push({ label: 'Vigezo na Masharti', url: terms, icon: 'document' });
+  if (privacy) links.push({ label: 'Sera ya Faragha', url: privacy, icon: 'privacy' });
+  return { intro: legacyString('aboutText'), links };
+}
+
 /** Stored values over defaults; unknown keys are dropped so typos never reach the app. */
 function get(section) {
   const d = DEFAULTS[section];
-  const saved = read(section);
+  const saved = section === 'about' && !hasRow('about') ? legacyAbout() : read(section);
   const out = {};
   for (const k of Object.keys(d)) out[k] = saved[k] === undefined || saved[k] === null ? d[k] : saved[k];
   return out;
@@ -96,7 +129,31 @@ function clean(section, input) {
     }
   }
   if (section === 'player') {
-    if (out.engine !== undefined && !['exo', 'basic'].includes(out.engine)) throw new Error('engine must be exo or basic');
+    if (out.engine !== undefined && !ENGINES.includes(out.engine)) throw new Error(`engine must be one of ${ENGINES.join(', ')}`);
+  }
+  if (section === 'about') {
+    if (out.sections !== undefined) {
+      if (!Array.isArray(out.sections) || out.sections.length > 30) throw new Error('sections must be a list of up to 30');
+      out.sections = out.sections
+        .map((x) => ({ title: String(x?.title || '').trim().slice(0, 100), body: String(x?.body || '').trim().slice(0, 6000) }))
+        .filter((x) => x.title || x.body);
+    }
+    if (out.links !== undefined) {
+      if (!Array.isArray(out.links) || out.links.length > 30) throw new Error('links must be a list of up to 30');
+      out.links = out.links
+        .map((x) => ({ label: String(x?.label || '').trim().slice(0, 60), url: String(x?.url || '').trim(), icon: String(x?.icon || 'link') }))
+        .filter((x) => x.label || x.url)
+        .map((x) => {
+          if (!x.label) throw new Error(`link ${x.url} needs a name`);
+          if (!/^(https?:\/\/[^\s]+|mailto:[^\s]+@[^\s]+|tel:\+?[0-9 ]{6,20})$/i.test(x.url)) {
+            throw new Error(`"${x.label}": link must start with https://, mailto: or tel:`);
+          }
+          if (!LINK_ICONS.includes(x.icon)) x.icon = 'link';
+          return x;
+        });
+    }
+    for (const k of ['tagline', 'footer']) if (out[k] !== undefined) out[k] = out[k].slice(0, 200);
+    if (out.intro !== undefined) out.intro = out.intro.slice(0, 6000);
   }
   if (section === 'payments') {
     if (out.provider !== undefined && out.provider !== '' && !require('../payments').PROVIDERS.includes(out.provider)) {
@@ -130,4 +187,4 @@ function paymentProviderName() {
   return get('payments').provider || config.payments.provider;
 }
 
-module.exports = { DEFAULTS, get, save, clean, paymentProviderName };
+module.exports = { DEFAULTS, LINK_ICONS, get, save, clean, paymentProviderName };

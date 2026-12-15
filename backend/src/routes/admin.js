@@ -7,7 +7,7 @@ const { rateLimit } = require('express-rate-limit');
 const db = require('../db');
 const config = require('../config');
 const { requireAdmin, signAdmin, safeEqual } = require('../middleware/auth');
-const { grantPlan, activeSubscription } = require('../services/subscription');
+const { grantPlan, grantTime, activeSubscription } = require('../services/subscription');
 const { settle } = require('./payments');
 const appSettings = require('../services/appSettings');
 
@@ -75,7 +75,7 @@ function clean(table, body) {
 const ENUMS = {
   stream_format: ['auto', 'hls', 'dash', 'other'],
   drm_type: ['none', 'clearkey', 'widevine'],
-  player_engine: ['default', 'exo', 'basic'],
+  player_engine: ['default', 'exo', 'webview', 'basic'],
 };
 
 /** Rejects channel values the player could not use. Throws Error with an admin-facing message. */
@@ -228,7 +228,7 @@ r.get('/settings/:section', (req, res) => {
   if (!d) return res.status(404).json({ error: 'not found' });
   const extra = req.params.section === 'payments'
     ? { providers: require('../payments').PROVIDERS, envProvider: config.payments.provider, activeProvider: appSettings.paymentProviderName() }
-    : {};
+    : req.params.section === 'about' ? { icons: appSettings.LINK_ICONS } : {};
   res.json({ values: appSettings.get(req.params.section), defaults: d, ...extra });
 });
 r.put('/settings/:section', (req, res) => {
@@ -241,7 +241,7 @@ r.put('/settings/:section', (req, res) => {
 });
 
 /* App config: whatsapp, support phone, version, apk url, about, terms... */
-r.get('/config', (_req, res) => res.json(db.prepare("SELECT * FROM app_config WHERE key NOT IN ('player', 'payments')").all()));
+r.get('/config', (_req, res) => res.json(db.prepare("SELECT * FROM app_config WHERE key NOT IN ('player', 'payments', 'about')").all()));
 r.put('/config', (req, res) => {
   const up = db.prepare('INSERT INTO app_config (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value');
   // player / payments are saved through /settings so they are validated.
@@ -251,7 +251,7 @@ r.put('/config', (req, res) => {
 });
 
 /* Users, payments, subscriptions */
-/** List users. ?q= name/phone/id, ?filter=all|active|expired|none, ?limit=&offset= */
+/** List users. ?q= name/phone/id/device ID, ?filter=all|active|expired|none, ?limit=&offset= */
 r.get('/users', (req, res) => {
   const q = String(req.query.q || '').trim();
   const filter = String(req.query.filter || 'all');
@@ -262,8 +262,10 @@ r.get('/users', (req, res) => {
   const where = [];
   const params = [];
   if (q) {
-    where.push("(COALESCE(u.phone,'') LIKE ? OR COALESCE(u.name,'') LIKE ? OR CAST(u.id AS TEXT) = ?)");
-    params.push(`%${q}%`, `%${q}%`, q);
+    // Device ID as the app shows it (e.g. 3F9A-0C21-B7E4) matches the start of the stored ID.
+    const dev = q.replace(/[^0-9a-z]/gi, '').toLowerCase();
+    where.push("(COALESCE(u.phone,'') LIKE ? OR COALESCE(u.name,'') LIKE ? OR CAST(u.id AS TEXT) = ? OR (length(?) >= 6 AND lower(u.device_id) LIKE ?))");
+    params.push(`%${q}%`, `%${q}%`, q, dev, `${dev}%`);
   }
   const lastExp = '(SELECT MAX(expires_at) FROM subscriptions s WHERE s.user_id = u.id)';
   if (filter === 'active') { where.push(`${lastExp} > ?`); params.push(now); }
@@ -312,7 +314,12 @@ r.delete('/users/:id', (req, res) => {
 
 r.post('/users/:id/grant', (req, res) => {
   try {
-    res.json(grantPlan(Number(req.params.id), req.body?.planId, null));
+    const b = req.body || {};
+    // { amount, unit, mode, planId?, note? } = any length; { planId } alone = that plan's length (older admin apps).
+    if (b.amount !== undefined) return res.json(grantTime(Number(req.params.id), b));
+    const sub = grantPlan(Number(req.params.id), b.planId, null);
+    db.prepare("UPDATE subscriptions SET source = 'admin' WHERE id = (SELECT MAX(id) FROM subscriptions WHERE user_id = ?)").run(Number(req.params.id));
+    res.json(sub);
   } catch (e) {
     res.status(400).json({ error: e.message });
   }

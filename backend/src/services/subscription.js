@@ -34,4 +34,67 @@ const grantPlan = db.transaction((userId, planId, paymentId) => {
   return activeSubscription(userId);
 });
 
-module.exports = { activeSubscription, grantPlan };
+const UNITS = {
+  minutes: { ms: 60000, max: 525600 },
+  hours: { ms: 3600000, max: 8760 },
+  days: { ms: 86400000, max: 1825 },
+  weeks: { ms: 7 * 86400000, max: 260 },
+  months: { max: 60 },
+};
+
+/** Adds (or with sign -1 subtracts) amount x unit to a date. Months are calendar months (Jan 31 + 1 = Feb 28/29). */
+function shift(date, amount, unit, sign = 1) {
+  if (unit !== 'months') return new Date(date.getTime() + sign * amount * UNITS[unit].ms);
+  const d = new Date(date.getTime());
+  const day = d.getUTCDate();
+  d.setUTCDate(1);
+  d.setUTCMonth(d.getUTCMonth() + sign * amount);
+  const last = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 0)).getUTCDate();
+  d.setUTCDate(Math.min(day, last));
+  return d;
+}
+
+/**
+ * Admin grant of any length.
+ *  mode "extend"  - added on top of the time the user has left (default)
+ *  mode "replace" - current time is ended and the new period starts now
+ *  mode "reduce"  - removes that much time from the end (never before now)
+ * planId is the name the user sees (default the hidden "Zawadi" gift plan).
+ */
+const grantTime = db.transaction((userId, { amount, unit, mode = 'extend', planId = 'gift', note = '' } = {}) => {
+  const u = UNITS[unit];
+  if (!u) throw new Error('unit must be minutes, hours, days, weeks or months');
+  const n = Number(amount);
+  if (!Number.isInteger(n) || n < 1 || n > u.max) throw new Error(`amount must be a whole number from 1 to ${u.max} ${unit}`);
+  if (!['extend', 'replace', 'reduce'].includes(mode)) throw new Error('mode must be extend, replace or reduce');
+  if (!db.prepare('SELECT 1 FROM users WHERE id = ?').get(userId)) throw new Error('user not found');
+  const plan = db.prepare('SELECT * FROM plans WHERE id = ?').get(planId || 'gift');
+  if (!plan) throw new Error('plan not found');
+  const cleanNote = String(note || '').trim().slice(0, 200) || null;
+
+  const now = new Date();
+  const nowIso = now.toISOString();
+  const latest = db.prepare('SELECT MAX(expires_at) AS exp FROM subscriptions WHERE user_id = ? AND expires_at > ?').get(userId, nowIso)?.exp;
+
+  if (mode === 'reduce') {
+    if (!latest) throw new Error('this user has no time to remove');
+    let end = shift(new Date(latest), n, unit, -1);
+    if (end < now) end = now;
+    const endIso = end.toISOString();
+    db.prepare('UPDATE subscriptions SET starts_at = ? WHERE user_id = ? AND starts_at > ?').run(endIso, userId, endIso);
+    db.prepare('UPDATE subscriptions SET expires_at = ? WHERE user_id = ? AND expires_at > ?').run(endIso, userId, endIso);
+    return activeSubscription(userId);
+  }
+
+  if (mode === 'replace') {
+    db.prepare('UPDATE subscriptions SET starts_at = ? WHERE user_id = ? AND starts_at > ?').run(nowIso, userId, nowIso);
+    db.prepare('UPDATE subscriptions SET expires_at = ? WHERE user_id = ? AND expires_at > ?').run(nowIso, userId, nowIso);
+  }
+  const start = mode === 'extend' && latest ? new Date(latest) : now;
+  const end = shift(start, n, unit);
+  db.prepare(`INSERT INTO subscriptions (user_id, plan_id, payment_id, starts_at, expires_at, source, note)
+              VALUES (?, ?, NULL, ?, ?, 'admin', ?)`).run(userId, plan.id, start.toISOString(), end.toISOString(), cleanNote);
+  return activeSubscription(userId);
+});
+
+module.exports = { activeSubscription, grantPlan, grantTime, UNITS };

@@ -50,6 +50,7 @@ r.get('/config', (_req, res) => {
   }
   // Always complete, so the app never depends on values built into it.
   out.player = appSettings.get('player');
+  out.about = appSettings.get('about');
   const pay = appSettings.get('payments');
   delete pay.provider; // server-side only
   out.payments = pay;
