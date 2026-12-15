@@ -157,16 +157,46 @@ for (const table of Object.keys(TABLES)) {
  * HLS master (with qualities), single-quality HLS, DASH, encryption hints. Used by "Check stream" in the admin.
  */
 r.post('/stream-check', async (req, res) => {
-  const url = String(req.body?.url || '').trim();
+  const rawUrl = String(req.body?.url || '').trim();
+  const [urlPart, ...pipeParts] = rawUrl.split('|');
+  const url = urlPart.trim();
   if (!/^https?:\/\//i.test(url)) return res.status(400).json({ error: 'Enter a link that starts with http:// or https://' });
-  const headers = {};
+  const headers = {
+    Accept: '*/*',
+    'Accept-Language': 'en-US,en;q=0.9,sw;q=0.8',
+    Connection: 'keep-alive',
+  };
+  // Decode Azam/Nagra tok_<jwt> Referer/Origin automatically if present.
+  const tokMatch = /\/tok_([^.]+)\.([^.]+)\.([^/]+)\//.exec(url);
+  if (tokMatch) {
+    try {
+      const payload = JSON.parse(Buffer.from(tokMatch[2], 'base64url').toString('utf8'));
+      const allowed = String(payload.url || payload.referer || payload.origin || '').trim();
+      if (/^https?:\/\//i.test(allowed)) {
+        const u = new URL(allowed);
+        headers.Origin = u.origin;
+        headers.Referer = `${u.origin}/`;
+      }
+    } catch { /* ignore malformed token */ }
+  }
+  // Inline pipe headers (url|Referer=...&User-Agent=...)
+  for (const seg of pipeParts) {
+    for (const pair of seg.split('&')) {
+      const i = pair.indexOf('=');
+      if (i > 0) {
+        const k = pair.slice(0, i).trim();
+        const v = pair.slice(i + 1).trim();
+        if (k && v) headers[k] = v;
+      }
+    }
+  }
   for (const line of String(req.body?.extra_headers || '').split('\n')) {
     const i = line.indexOf(':');
     if (i > 0) headers[line.slice(0, i).trim()] = line.slice(i + 1).trim();
   }
   if (req.body?.referer) headers.Referer = String(req.body.referer);
   if (req.body?.origin) headers.Origin = String(req.body.origin);
-  headers['User-Agent'] = String(req.body?.user_agent || '') || appSettings.get('player').userAgent;
+  headers['User-Agent'] = String(req.body?.user_agent || '') || headers['User-Agent'] || appSettings.get('player').userAgent;
   const started = Date.now();
   try {
     const resp = await fetch(url, { headers, redirect: 'follow', signal: AbortSignal.timeout(10_000) });

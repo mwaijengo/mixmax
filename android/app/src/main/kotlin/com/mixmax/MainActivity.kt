@@ -1,4 +1,4 @@
-package com.example.mixmax
+package com.mixmax
 
 import io.flutter.embedding.android.FlutterActivity
 

@@ -22,13 +22,22 @@ function stream(row) {
     return { kid, key };
   });
   const headers = {};
+  const setHeader = (k, v) => {
+    const key = String(k || '').trim();
+    const val = String(v || '').trim();
+    if (!key || !val) return;
+    for (const existing of Object.keys(headers)) {
+      if (existing.toLowerCase() === key.toLowerCase()) delete headers[existing];
+    }
+    headers[key] = val;
+  };
   for (const line of String(row.extra_headers || '').split('\n')) {
     const i = line.indexOf(':');
-    if (i > 0) headers[line.slice(0, i).trim()] = line.slice(i + 1).trim();
+    if (i > 0) setHeader(line.slice(0, i), line.slice(i + 1));
   }
-  if (row.referer) headers.Referer = row.referer;
-  if (row.origin) headers.Origin = row.origin;
-  if (row.user_agent) headers['User-Agent'] = row.user_agent;
+  if (row.referer) setHeader('Referer', row.referer);
+  if (row.origin) setHeader('Origin', row.origin);
+  if (row.user_agent) setHeader('User-Agent', row.user_agent);
   return {
     url,
     format: ['hls', 'dash', 'other'].includes(row.stream_format) ? row.stream_format : 'auto',

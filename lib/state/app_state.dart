@@ -5,6 +5,8 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../core/api.dart';
 import '../models/models.dart';
+import '../player/embed_api_resolver.dart';
+import '../player/playback_http_headers.dart';
 
 enum PlayerMode { internal, external }
 
@@ -191,11 +193,46 @@ class AppState extends ChangeNotifier {
   Future<(StreamInfo, PlayerSettings)> _fetchStream(int channelId) async {
     final res = await api.get('/channels/$channelId/stream') as Map<String, dynamic>;
     final player = res['player'] is Map ? PlayerSettings.fromJson(res['player']) : config.player;
-    if (res['stream'] is Map) return (StreamInfo.fromJson(Map<String, dynamic>.from(res['stream'] as Map)), player);
-    // Older server: first link of the multi-link list.
-    final old = (res['streams'] as List?) ?? const [];
-    if (old.isEmpty) throw ApiException(503, 'no_stream', 'Kituo hiki hakipatikani kwa sasa');
-    return (StreamInfo(url: (old.first as Map)['url'].toString()), player);
+    StreamInfo stream;
+    if (res['stream'] is Map) {
+      stream = StreamInfo.fromJson(Map<String, dynamic>.from(res['stream'] as Map));
+    } else {
+      // Older server: first link of the multi-link list.
+      final old = (res['streams'] as List?) ?? const [];
+      if (old.isEmpty) throw ApiException(503, 'no_stream', 'Kituo hiki hakipatikani kwa sasa');
+      stream = StreamInfo(url: (old.first as Map)['url'].toString());
+    }
+    // Resolve PHP / embed gateway URLs into direct HLS/DASH + DRM when not forced to WebView.
+    if (player.channelEngine != 'webview' && EmbedApiResolver.isGatewayUrl(stream.url)) {
+      final resolved = await EmbedApiResolver.resolve(stream.url, extraHeaders: stream.headers);
+      if (resolved != null) {
+        final mergedHeaders = mergePlaybackHeaders(
+          resolved.streamUrl,
+          fromApi: {...resolved.headers, ...stream.headers},
+          fallbackUserAgent: player.userAgent,
+        );
+        DrmInfo? drm = stream.drm;
+        if (resolved.clearKey.isNotEmpty) {
+          final keys = <({String kid, String key})>[];
+          for (final pair in resolved.clearKey.split(RegExp(r'[\s,;|]+'))) {
+            final parts = pair.trim().split(':');
+            if (parts.length == 2 && parts[0].isNotEmpty && parts[1].isNotEmpty) {
+              keys.add((kid: parts[0].trim(), key: parts[1].trim()));
+            }
+          }
+          if (keys.isNotEmpty) drm = DrmInfo(type: 'clearkey', keys: keys);
+        } else if (resolved.licenseUrl.isNotEmpty) {
+          drm = DrmInfo(type: 'widevine', licenseUrl: resolved.licenseUrl);
+        }
+        stream = stream.copyWith(
+          url: resolved.streamUrl,
+          format: resolved.format,
+          drm: drm,
+          headers: mergedHeaders,
+        );
+      }
+    }
+    return (stream, player);
   }
 
   /// Re-reads app settings (payments, player) without reloading everything.

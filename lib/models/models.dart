@@ -1,3 +1,5 @@
+import '../player/playback_http_headers.dart';
+
 DateTime? _date(dynamic v) => v == null ? null : DateTime.tryParse(v.toString());
 
 class Channel {
@@ -56,31 +58,43 @@ class StreamInfo {
   /// auto | hls | dash | other
   final String format;
   final DrmInfo? drm;
-  /// Referer / Origin / User-Agent the stream server expects.
+  /// Referer / Origin / User-Agent / extra headers the stream server expects.
   final Map<String, String> headers;
 
-  StreamInfo({required this.url, this.format = 'auto', this.drm, this.headers = const {}});
+  StreamInfo({required String url, this.format = 'auto', this.drm, Map<String, String> headers = const {}})
+      : url = parseInlineHeaders(url).url,
+        headers = {
+          ...parseInlineHeaders(url).inlineHeaders,
+          for (final e in headers.entries)
+            if (e.key.trim().isNotEmpty && e.value.trim().isNotEmpty)
+              canonicalHeaderName(e.key.trim()): e.value.trim(),
+        };
+
+  StreamInfo copyWith({
+    String? url,
+    String? format,
+    DrmInfo? drm,
+    Map<String, String>? headers,
+  }) =>
+      StreamInfo(
+        url: url ?? this.url,
+        format: format ?? this.format,
+        drm: drm ?? this.drm,
+        headers: headers ?? this.headers,
+      );
 
   bool get isDash => format == 'dash' || (format == 'auto' && url.toLowerCase().contains('.mpd'));
 
   /// YouTube video id when the link is a YouTube page (watch, youtu.be, live, shorts, embed), else null.
-  String? get youTubeId {
-    final u = Uri.tryParse(url.trim());
-    if (u == null) return null;
-    final host = u.host.toLowerCase().replaceFirst(RegExp(r'^(www\.|m\.|music\.)'), '');
-    if (host == 'youtu.be') return u.pathSegments.isEmpty ? null : u.pathSegments.first;
-    if (host != 'youtube.com' && host != 'youtube-nocookie.com') return null;
-    if (u.queryParameters['v'] != null) return u.queryParameters['v'];
-    final seg = u.pathSegments;
-    if (seg.length >= 2 && const ['live', 'shorts', 'embed', 'v'].contains(seg.first)) return seg[1];
-    return null;
-  }
+  String? get youTubeId => extractYouTubeVideoId(url);
 
   bool get isYouTube => youTubeId != null;
   bool get isHls => format == 'hls' || (format == 'auto' && url.toLowerCase().contains('.m3u8'));
+  bool get isGateway => isGatewayPlaybackUrl(url);
 
-  /// Only a plain link (no DRM, no special headers) can be handed to an outside player.
-  bool get externalFriendly => drm == null && headers.keys.every((k) => k == 'User-Agent');
+  /// Only a plain link (no DRM, no gateway page, no special headers) can be handed to an outside player.
+  bool get externalFriendly =>
+      drm == null && !isGateway && headers.keys.every((k) => k.toLowerCase() == 'user-agent');
 
   factory StreamInfo.fromJson(Map<String, dynamic> j) => StreamInfo(
         url: j['url'].toString(),
@@ -350,13 +364,19 @@ class PlayerEngines {
   };
   static String parse(Object? v) => all.contains(v) ? v as String : 'auto';
 
-  /// Engines to try, best first. Fixed cases: YouTube only plays in YouTube's player and DRM only
-  /// in ExoPlayer. Otherwise: the admin's choice for this channel, then the user's choice from
-  /// Settings, then the admin default, then the best order for the link type. With the admin's
-  /// "fallback" off, only the first one is tried.
+  /// Engines to try, best first. Fixed cases: YouTube plays in YouTube's embed player,
+  /// unresolved HTML/PHP gateway pages play in WebView, Widevine plays in ExoPlayer, and
+  /// ClearKey tries ExoPlayer first with WebView Shaka fallback. Otherwise: admin channel
+  /// choice > user choice > admin default > best order for link type.
   static List<String> orderFor(StreamInfo s, PlayerSettings st, String userPick) {
     if (s.isYouTube) return const ['youtube'];
-    if (s.drm != null) return const ['exo'];
+    if (s.isGateway) return const ['webview'];
+    if (s.drm != null) {
+      if (s.drm!.type == 'clearkey' && s.drm!.keys.isNotEmpty && st.fallbackEngine) {
+        return const ['exo', 'webview'];
+      }
+      return const ['exo'];
+    }
     final byType = s.isDash
         ? const ['exo', 'webview', 'basic']
         : s.isHls
@@ -390,15 +410,15 @@ class PlayerSettings {
     this.engine = 'auto',
     this.channelEngine,
     this.fallbackEngine = true,
-    this.userAgent = 'MixMax/1.0 (Android)',
+    this.userAgent = playbackChromeUserAgent,
     this.retries = 3,
     this.retryDelaySeconds = 2,
     this.startTimeoutSeconds = 15,
     this.liveStream = true,
-    this.minBufferMs = 15000,
-    this.maxBufferMs = 50000,
-    this.bufferForPlaybackMs = 2500,
-    this.bufferForPlaybackAfterRebufferMs = 5000,
+    this.minBufferMs = 25000,
+    this.maxBufferMs = 60000,
+    this.bufferForPlaybackMs = 500,
+    this.bufferForPlaybackAfterRebufferMs = 1500,
     this.mediumMaxHeight = 540,
     this.allowExternal = true,
     this.errorMessage = 'Kituo hakipatikani kwa sasa. Jaribu tena baadaye.',
@@ -408,11 +428,13 @@ class PlayerSettings {
   factory PlayerSettings.fromJson(dynamic raw) {
     final j = raw is Map ? raw : const {};
     const d = PlayerSettings();
+    final rawUa = _str(j['userAgent'], d.userAgent).trim();
+    final effectiveUa = isLegacyDefaultUserAgent(rawUa) ? playbackChromeUserAgent : rawUa;
     return PlayerSettings(
       engine: PlayerEngines.parse(j['defaultEngine'] ?? j['engine']),
       channelEngine: PlayerEngines.all.contains(j['channelEngine']) ? j['channelEngine'] as String : null,
       fallbackEngine: _bool(j['fallbackEngine'], d.fallbackEngine),
-      userAgent: _str(j['userAgent'], d.userAgent).trim().isEmpty ? d.userAgent : _str(j['userAgent'], d.userAgent),
+      userAgent: effectiveUa,
       retries: _int(j['retries'], d.retries),
       retryDelaySeconds: _int(j['retryDelaySeconds'], d.retryDelaySeconds),
       startTimeoutSeconds: _int(j['startTimeoutSeconds'], d.startTimeoutSeconds),

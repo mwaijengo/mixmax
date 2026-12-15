@@ -1,45 +1,60 @@
 package uz.shs.better_player_plus
 
 import android.net.Uri
-import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.HttpDataSource
 
 internal object DataSourceUtils {
-    private const val USER_AGENT = "User-Agent"
-    private const val USER_AGENT_PROPERTY = "http.agent"
+    private const val CHROME_USER_AGENT =
+        "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 " +
+            "(KHTML, like Gecko) Chrome/130.0.6723.107 Mobile Safari/537.36"
+    private const val CONNECT_TIMEOUT_MS = 12_000
+    private const val READ_TIMEOUT_MS = 20_000
 
     @JvmStatic
-    fun getUserAgent(headers: Map<String, String>?): String? {
-        var userAgent = System.getProperty(USER_AGENT_PROPERTY)
-        if (headers != null && headers.containsKey(USER_AGENT)) {
-            val userAgentHeader = headers[USER_AGENT]
-            if (userAgentHeader != null) {
-                userAgent = userAgentHeader
-            }
-        }
-        return userAgent
+    fun getUserAgent(headers: Map<String, String>?): String {
+        val fromHeaders = headers?.entries
+            ?.firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }
+            ?.value
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() && !it.lowercase().startsWith("mixmax/") }
+        return fromHeaders ?: CHROME_USER_AGENT
     }
 
     @JvmStatic
     fun getDataSourceFactory(
         userAgent: String?,
         headers: Map<String, String>?
-    ): DataSource.Factory {
-        val dataSourceFactory: DataSource.Factory = DefaultHttpDataSource.Factory()
-            .setUserAgent(userAgent)
+    ): HttpDataSource.Factory {
+        val effectiveUa = userAgent?.trim()
+            ?.takeIf { it.isNotEmpty() && !it.lowercase().startsWith("mixmax/") }
+            ?: CHROME_USER_AGENT
+        val factory = DefaultHttpDataSource.Factory()
+            .setUserAgent(effectiveUa)
             .setAllowCrossProtocolRedirects(true)
-            .setConnectTimeoutMs(DefaultHttpDataSource.DEFAULT_CONNECT_TIMEOUT_MILLIS)
-            .setReadTimeoutMs(DefaultHttpDataSource.DEFAULT_READ_TIMEOUT_MILLIS)
-        if (headers != null) {
-            val notNullHeaders = mutableMapOf<String, String>()
-            headers.forEach { entry ->
-                notNullHeaders[entry.key] = entry.value
+            .setKeepPostFor302Redirects(true)
+            .setConnectTimeoutMs(CONNECT_TIMEOUT_MS)
+            .setReadTimeoutMs(READ_TIMEOUT_MS)
+
+        val cleaned = LinkedHashMap<String, String>()
+        headers?.forEach { (rawKey, rawVal) ->
+            val k = rawKey.trim()
+            val v = rawVal.trim()
+            if (k.isNotEmpty() && v.isNotEmpty()) {
+                cleaned.keys.firstOrNull { it.equals(k, ignoreCase = true) }?.let(cleaned::remove)
+                cleaned[k] = v
             }
-            (dataSourceFactory as DefaultHttpDataSource.Factory).setDefaultRequestProperties(
-                notNullHeaders
-            )
         }
-        return dataSourceFactory
+        cleaned.keys.firstOrNull { it.equals("User-Agent", ignoreCase = true) }?.let(cleaned::remove)
+        cleaned["User-Agent"] = effectiveUa
+        if (cleaned.keys.none { it.equals("Accept", ignoreCase = true) }) {
+            cleaned["Accept"] = "*/*"
+        }
+        if (cleaned.keys.none { it.equals("Connection", ignoreCase = true) }) {
+            cleaned["Connection"] = "keep-alive"
+        }
+        factory.setDefaultRequestProperties(cleaned)
+        return factory
     }
 
     @JvmStatic
@@ -48,6 +63,6 @@ internal object DataSourceUtils {
             return false
         }
         val scheme = uri.scheme
-        return scheme == "http" || scheme == "https"
+        return scheme.equals("http", ignoreCase = true) || scheme.equals("https", ignoreCase = true)
     }
 }

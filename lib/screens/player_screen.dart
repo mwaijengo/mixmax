@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import 'package:better_player_plus/better_player_plus.dart';
+import 'package:url_launcher/url_launcher.dart';
 import 'package:video_player/video_player.dart' as vp;
 import 'package:wakelock_plus/wakelock_plus.dart';
 
@@ -11,6 +12,7 @@ import '../core/api.dart';
 import '../core/format.dart';
 import '../core/theme.dart';
 import '../models/models.dart';
+import '../player/playback_http_headers.dart';
 import '../state/app_state.dart';
 import '../widgets/common.dart';
 import '../widgets/web_stream_player.dart';
@@ -49,6 +51,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   bool _loading = true;
   String? _error;
   bool _needsSubscription = false;
+  bool _youtubeEmbedBlocked = false;
   int _retries = 0;
 
   bool _locked = false;
@@ -137,7 +140,11 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     }
   }
 
-  Map<String, String> _headers(StreamInfo s) => {'User-Agent': _settings.userAgent, ...s.headers};
+  Map<String, String> _headers(StreamInfo s) => mergePlaybackHeaders(
+        s.url,
+        fromApi: s.headers.isEmpty ? null : s.headers,
+        fallbackUserAgent: _settings.userAgent,
+      );
 
   BetterPlayerDataSource _source(StreamInfo s) {
     final headers = _headers(s);
@@ -163,6 +170,11 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       useAsmsTracks: true,
       useAsmsAudioTracks: true,
       useAsmsSubtitles: false,
+      cacheConfiguration: const BetterPlayerCacheConfiguration(
+        useCache: true,
+        maxCacheSize: 150 * 1024 * 1024,
+        maxCacheFileSize: 15 * 1024 * 1024,
+      ),
       bufferingConfiguration: BetterPlayerBufferingConfiguration(
         minBufferMs: st.minBufferMs,
         maxBufferMs: st.maxBufferMs < st.minBufferMs ? st.minBufferMs : st.maxBufferMs,
@@ -197,23 +209,33 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       _loading = true;
       _buffering = false;
       _error = null;
+      _youtubeEmbedBlocked = false;
     });
     // No picture within the admin's start timeout counts as a failure (covers links that hang).
     _startTimer = Timer(Duration(seconds: _settings.startTimeoutSeconds), () {
       if (mounted && session == _session && _loading) _handleStreamError();
     });
 
-    // YouTube links play in YouTube's own embedded player, inside the same in-app web view.
+    // YouTube links play in YouTube's embedded player; unresolved PHP/HTML gateways load as embed pages;
+    // direct HLS/DASH/file streams run in Shaka Player inside the WebView.
     if (_engine == 'webview' || _engine == 'youtube') {
+      final clearKeys = <String, String>{
+        if (src.drm != null && src.drm!.type == 'clearkey')
+          for (final k in src.drm!.keys)
+            if (k.kid.isNotEmpty && k.key.isNotEmpty)
+              k.kid.replaceAll('-', '').toLowerCase(): k.key.replaceAll('-', '').toLowerCase(),
+      };
       late final WebStreamController w;
       w = WebStreamController(
         url: src.url,
         youTubeId: _engine == 'youtube' ? src.youTubeId : null,
+        isEmbedPage: _engine == 'webview' && src.isGateway,
         isHls: src.isHls,
         isDash: src.isDash,
         headers: _headers(src),
+        clearKeys: clearKeys,
         bufferSeconds: (_settings.minBufferMs / 1000).round().clamp(5, 60),
-        rebufferSeconds: (_settings.bufferForPlaybackMs / 1000).ceil().clamp(1, 10),
+        rebufferSeconds: (_settings.bufferForPlaybackMs / 1000).ceil().clamp(1, 5),
         onChanged: () {
           if (mounted && session == _session) setState(() => _buffering = w.buffering);
         },
@@ -223,8 +245,19 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
             _applyQuality();
           }
         },
-        onError: (_) {
-          if (mounted && session == _session) _handleStreamError();
+        onError: (reason) {
+          if (!mounted || session != _session) return;
+          if (_engine == 'youtube' && (reason.contains(' 101 ') || reason.contains(' 150 '))) {
+            _startTimer?.cancel();
+            setState(() {
+              _closePlayers();
+              _loading = false;
+              _youtubeEmbedBlocked = true;
+              _error = 'Mmiliki wa video hii ya YouTube amezuia kuicheza ndani ya app nyingine.';
+            });
+            return;
+          }
+          _handleStreamError();
         },
       );
       setState(() => _w = w);
@@ -740,11 +773,20 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
           // Tight size below + fit: fill + expandToFill: false = ExoPlayer fills exactly this box.
           player = BetterPlayer(controller: _c!);
         } else if (_w != null) {
-          player = WebStreamView(controller: _w!);
+          player = WebStreamView(
+            key: ValueKey(_w),
+            controller: _w!,
+            interactive: _engine == 'webview' && (_stream?.isGateway ?? false),
+          );
         } else if (_v != null && _v!.value.isInitialized) {
           player = vp.VideoPlayer(_v!);
         }
         if (player == null) return const SizedBox.expand();
+        if (_w != null && _fit == 'contain') {
+          return Center(
+            child: SizedBox(width: s.width, height: s.height, child: player),
+          );
+        }
         return ClipRect(
           child: OverflowBox(
             minWidth: s.width,
@@ -1056,20 +1098,27 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
         const SizedBox(height: 10),
         Text(_error!, textAlign: TextAlign.center, style: const TextStyle(fontSize: 15)),
         const SizedBox(height: 14),
-        ElevatedButton(
-          onPressed: () {
-            if (_needsSubscription) {
-              final state = _state;
-              Navigator.of(context).popUntil((r) => r.isFirst);
-              state.goToPayments();
-            } else {
-              _retries = 0;
-              _state.forgetStream(widget.channel.id); // pick up a link the admin just fixed
-              _load();
-            }
-          },
-          child: Text(_needsSubscription ? 'Lipia Kifurushi' : 'Jaribu Tena'),
-        ),
+        if (_youtubeEmbedBlocked && _stream != null)
+          ElevatedButton.icon(
+            onPressed: () => launchUrl(Uri.parse(_stream!.url), mode: LaunchMode.externalApplication),
+            icon: const Icon(Icons.open_in_new_rounded, size: 18),
+            label: const Text('Fungua kwenye YouTube'),
+          )
+        else
+          ElevatedButton(
+            onPressed: () {
+              if (_needsSubscription) {
+                final state = _state;
+                Navigator.of(context).popUntil((r) => r.isFirst);
+                state.goToPayments();
+              } else {
+                _retries = 0;
+                _state.forgetStream(widget.channel.id); // pick up a link the admin just fixed
+                _load();
+              }
+            },
+            child: Text(_needsSubscription ? 'Lipia Kifurushi' : 'Jaribu Tena'),
+          ),
       ]),
     );
   }

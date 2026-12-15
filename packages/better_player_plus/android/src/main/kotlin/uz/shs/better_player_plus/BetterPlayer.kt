@@ -47,8 +47,9 @@ import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.util.Util
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DefaultDataSource
-import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.LoadControl
 import androidx.media3.exoplayer.dash.DashMediaSource
@@ -68,6 +69,8 @@ import androidx.media3.exoplayer.source.ClippingMediaSource
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
+import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import java.io.File
 import java.lang.Exception
 import java.lang.IllegalStateException
@@ -100,7 +103,20 @@ internal class BetterPlayer(
     private val workerObserverMap: HashMap<UUID, Observer<WorkInfo?>>
     private val customDefaultLoadControl: CustomDefaultLoadControl =
         customDefaultLoadControl ?: CustomDefaultLoadControl()
+    private val appContext: Context = context.applicationContext
     private var lastSendBufferedPosition = 0L
+    // Retained for automatic 403/404 page-header retry and HLS <-> Progressive fallback.
+    private var activeUri: Uri? = null
+    private var activeHeaders: Map<String, String> = emptyMap()
+    private var activeContentType: Int = C.CONTENT_TYPE_HLS
+    private var activeUseCache: Boolean = false
+    private var activeMaxCacheSize: Long = 0L
+    private var activeMaxCacheFileSize: Long = 0L
+    private var activeOverriddenDuration: Long = 0L
+    private var activeCacheKey: String? = null
+    private var triedPageHeaders: Boolean = false
+    private var triedOtherFormat: Boolean = false
+    private var liveRecoveries: Int = 0
 
     init {
         val loadBuilder = DefaultLoadControl.Builder()
@@ -110,10 +126,18 @@ internal class BetterPlayer(
             this.customDefaultLoadControl.bufferForPlaybackMs,
             this.customDefaultLoadControl.bufferForPlaybackAfterRebufferMs
         )
+        loadBuilder.setPrioritizeTimeOverSizeThresholds(true)
+        loadBuilder.setBackBuffer(30_000, true)
         loadControl = loadBuilder.build()
+        val renderersFactory = DefaultRenderersFactory(context).apply {
+            setEnableDecoderFallback(true)
+        }
         exoPlayer = ExoPlayer.Builder(context)
+            .setRenderersFactory(renderersFactory)
             .setTrackSelector(trackSelector)
             .setLoadControl(loadControl)
+            .setWakeMode(C.WAKE_MODE_LOCAL)
+            .setHandleAudioBecomingNoisy(true)
             .build()
         workManager = WorkManager.getInstance(context)
         workerObserverMap = HashMap()
@@ -139,13 +163,14 @@ internal class BetterPlayer(
         this.key = key
         isInitialized = false
         val uri = Uri.parse(dataSource)
-        var dataSourceFactory: DataSource.Factory?
-        val userAgent = getUserAgent(headers)
+        val effectiveHeaders = headers ?: emptyMap()
+        val userAgent = getUserAgent(effectiveHeaders)
         if (!licenseUrl.isNullOrEmpty()) {
+            val effectiveDrmHeaders = if (!drmHeaders.isNullOrEmpty()) drmHeaders else effectiveHeaders
             val httpMediaDrmCallback =
-                HttpMediaDrmCallback(licenseUrl, DefaultHttpDataSource.Factory())
-            if (drmHeaders != null) {
-                for ((drmKey, drmValue) in drmHeaders) {
+                HttpMediaDrmCallback(licenseUrl, getDataSourceFactory(userAgent, effectiveDrmHeaders))
+            for ((drmKey, drmValue) in effectiveDrmHeaders) {
+                if (drmValue.isNotBlank()) {
                     httpMediaDrmCallback.setKeyRequestProperty(drmKey, drmValue)
                 }
             }
@@ -161,13 +186,14 @@ internal class BetterPlayer(
                         ) { uuid: UUID? ->
                             try {
                                 val mediaDrm = FrameworkMediaDrm.newInstance(uuid!!)
-                                // Force L3.
-                                mediaDrm.setPropertyString("securityLevel", "L3")
+                                // Prefer L3 when available for wide compatibility across Android IPTV devices.
+                                runCatching { mediaDrm.setPropertyString("securityLevel", "L3") }
                                 return@setUuidAndExoMediaDrmProvider mediaDrm
                             } catch (e: UnsupportedDrmException) {
                                 return@setUuidAndExoMediaDrmProvider DummyExoMediaDrm()
                             }
                         }
+                        .setPlayClearSamplesWithoutKeys(true)
                         .setMultiSession(false)
                         .build(httpMediaDrmCallback)
                 }
@@ -181,33 +207,56 @@ internal class BetterPlayer(
                     .setUuidAndExoMediaDrmProvider(
                         C.CLEARKEY_UUID,
                         FrameworkMediaDrm.DEFAULT_PROVIDER
-                    ).build(LocalMediaDrmCallback(clearKey.toByteArray()))
+                    )
+                    .setPlayClearSamplesWithoutKeys(true)
+                    .build(LocalMediaDrmCallback(clearKey.toByteArray()))
             }
         } else {
             drmSessionManager = null
         }
-        if (isHTTP(uri)) {
-            dataSourceFactory = getDataSourceFactory(userAgent, headers)
-            if (useCache && maxCacheSize > 0 && maxCacheFileSize > 0) {
-                dataSourceFactory = CacheDataSourceFactory(
+
+        activeUri = uri
+        activeHeaders = effectiveHeaders
+        activeUseCache = useCache
+        activeMaxCacheSize = maxCacheSize
+        activeMaxCacheFileSize = maxCacheFileSize
+        activeOverriddenDuration = overriddenDuration
+        activeCacheKey = cacheKey
+        activeContentType = resolveContentType(uri, formatHint)
+        triedPageHeaders = effectiveHeaders.keys.any { it.equals("Referer", ignoreCase = true) }
+        triedOtherFormat = false
+        liveRecoveries = 0
+
+        prepareActiveSource(context)
+        result.success(null)
+    }
+
+    private fun prepareActiveSource(context: Context) {
+        val uri = activeUri ?: return
+        val userAgent = getUserAgent(activeHeaders)
+        var dataSourceFactory: DataSource.Factory = if (isHTTP(uri)) {
+            val httpFactory = getDataSourceFactory(userAgent, activeHeaders)
+            if (activeUseCache && activeMaxCacheSize > 0 && activeMaxCacheFileSize > 0) {
+                CacheDataSourceFactory(
                     context,
-                    maxCacheSize,
-                    maxCacheFileSize,
-                    dataSourceFactory
+                    activeMaxCacheSize,
+                    activeMaxCacheFileSize,
+                    httpFactory
                 )
+            } else {
+                httpFactory
             }
         } else {
-            dataSourceFactory = DefaultDataSource.Factory(context)
+            DefaultDataSource.Factory(context)
         }
-        val mediaSource = buildMediaSource(uri, dataSourceFactory, formatHint, cacheKey, context)
-        if (overriddenDuration != 0L) {
-            val clippingMediaSource = ClippingMediaSource(mediaSource, 0, overriddenDuration * 1000)
+        val mediaSource = buildMediaSource(uri, dataSourceFactory, activeContentType, activeCacheKey, context)
+        if (activeOverriddenDuration != 0L) {
+            val clippingMediaSource = ClippingMediaSource(mediaSource, 0, activeOverriddenDuration * 1000)
             exoPlayer?.setMediaSource(clippingMediaSource)
         } else {
             exoPlayer?.setMediaSource(mediaSource)
         }
         exoPlayer?.prepare()
-        result.success(null)
     }
 
     fun setupPlayerNotification(
@@ -379,22 +428,9 @@ internal class BetterPlayer(
         bitmap = null
     }
 
-    private fun buildMediaSource(
-        uri: Uri,
-        mediaDataSourceFactory: DataSource.Factory,
-        formatHint: String?,
-        cacheKey: String?,
-        context: Context
-    ): MediaSource {
-        val type: Int
-        if (formatHint == null) {
-            var lastPathSegment = uri.lastPathSegment
-            if (lastPathSegment == null) {
-                lastPathSegment = ""
-            }
-            type = Util.inferContentTypeForExtension(lastPathSegment)
-        } else {
-            type = when (formatHint) {
+    private fun resolveContentType(uri: Uri, formatHint: String?): Int {
+        if (formatHint != null) {
+            return when (formatHint) {
                 FORMAT_SS -> C.CONTENT_TYPE_SS
                 FORMAT_DASH -> C.CONTENT_TYPE_DASH
                 FORMAT_HLS -> C.CONTENT_TYPE_HLS
@@ -402,10 +438,80 @@ internal class BetterPlayer(
                 else -> -1
             }
         }
+        val raw = uri.toString().lowercase()
+        val path = uri.path?.lowercase().orEmpty()
+        return when {
+            path.endsWith(".mpd") || (raw.contains(".mpd") && !raw.contains(".m3u8")) -> C.CONTENT_TYPE_DASH
+            path.endsWith(".m3u8") || path.endsWith(".m3u") || raw.contains(".m3u8") -> C.CONTENT_TYPE_HLS
+            path.endsWith(".ts") || path.endsWith(".mp4") || path.endsWith(".m4v") ||
+                path.endsWith(".mkv") || path.endsWith(".webm") -> C.CONTENT_TYPE_OTHER
+            isRawTransportStream(uri) -> C.CONTENT_TYPE_OTHER
+            else -> Util.inferContentTypeForExtension(uri.lastPathSegment ?: "")
+        }
+    }
+
+    private fun isRawTransportStream(uri: Uri): Boolean {
+        val path = uri.path?.lowercase().orEmpty()
+        if (uri.scheme.equals("http", ignoreCase = true) && !path.contains('.')) return true
+        return Regex(
+            """^https?://[^/]+/(live|stream)/[^/]+/[^/]+/[^/?#]+$""",
+            RegexOption.IGNORE_CASE
+        ).containsMatchIn(uri.toString().substringBefore('#'))
+    }
+
+    private fun hlsRetryPolicy(): LoadErrorHandlingPolicy {
+        return object : DefaultLoadErrorHandlingPolicy(3) {
+            override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
+                val code = (loadErrorInfo.exception as? HttpDataSource.InvalidResponseCodeException)?.responseCode
+                if (code == 403 || code == 404 || code == 410 || loadErrorInfo.errorCount >= 3) {
+                    return C.TIME_UNSET
+                }
+                return super.getRetryDelayMsFor(loadErrorInfo)
+            }
+        }
+    }
+
+    private fun httpStatus(error: PlaybackException): Int? {
+        return generateSequence(error as Throwable) { it.cause }
+            .filterIsInstance<HttpDataSource.InvalidResponseCodeException>()
+            .firstOrNull()
+            ?.responseCode
+    }
+
+    private fun pageHeadersForRetry(headers: Map<String, String>, uri: Uri): Map<String, String>? {
+        if (headers.keys.any { it.equals("Referer", ignoreCase = true) }) return null
+        if (uri.scheme.isNullOrBlank() || uri.host.isNullOrBlank()) return null
+        val port = when (uri.port) {
+            -1, 80, 443 -> ""
+            else -> ":${uri.port}"
+        }
+        val origin = "${uri.scheme}://${uri.host}$port"
+        return LinkedHashMap(headers).apply {
+            put("Origin", origin)
+            put("Referer", "$origin/")
+        }
+    }
+
+    private fun buildMediaSource(
+        uri: Uri,
+        mediaDataSourceFactory: DataSource.Factory,
+        type: Int,
+        cacheKey: String?,
+        context: Context
+    ): MediaSource {
         val mediaItemBuilder = MediaItem.Builder()
         mediaItemBuilder.setUri(uri)
         if (!cacheKey.isNullOrEmpty()) {
             mediaItemBuilder.setCustomCacheKey(cacheKey)
+        }
+        if (type == C.CONTENT_TYPE_HLS) {
+            mediaItemBuilder.setLiveConfiguration(
+                MediaItem.LiveConfiguration.Builder()
+                    .setTargetOffsetMs(12_000)
+                    .setMinOffsetMs(2_000)
+                    .setMaxOffsetMs(60_000)
+                    .build()
+            )
         }
         val mediaItem = mediaItemBuilder.build()
         var drmSessionManagerProvider: DrmSessionManagerProvider? = null
@@ -418,6 +524,7 @@ internal class BetterPlayer(
                 DefaultSsChunkSource.Factory(mediaDataSourceFactory),
                 DefaultDataSource.Factory(context, mediaDataSourceFactory)
             ).apply {
+                setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(4))
                 if (drmSessionManagerProvider != null) {
                     setDrmSessionManagerProvider(drmSessionManagerProvider!!)
                 }
@@ -427,12 +534,16 @@ internal class BetterPlayer(
                 DefaultDashChunkSource.Factory(mediaDataSourceFactory),
                 DefaultDataSource.Factory(context, mediaDataSourceFactory)
             ).apply {
+                setFallbackTargetLiveOffsetMs(12_000)
+                setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(4))
                 if (drmSessionManagerProvider != null) {
                     setDrmSessionManagerProvider(drmSessionManagerProvider!!)
                 }
             }.createMediaSource(mediaItem)
 
             C.CONTENT_TYPE_HLS -> HlsMediaSource.Factory(mediaDataSourceFactory)
+                .setAllowChunklessPreparation(false)
+                .setLoadErrorHandlingPolicy(hlsRetryPolicy())
                 .apply {
                     if (drmSessionManagerProvider != null) {
                         setDrmSessionManagerProvider(drmSessionManagerProvider!!)
@@ -443,6 +554,7 @@ internal class BetterPlayer(
                 mediaDataSourceFactory,
                 DefaultExtractorsFactory()
             ).apply {
+                setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(4))
                 if (drmSessionManagerProvider != null) {
                     setDrmSessionManagerProvider(drmSessionManagerProvider!!)
                 }
@@ -505,6 +617,49 @@ internal class BetterPlayer(
             }
 
             override fun onPlayerError(error: PlaybackException) {
+                val player = exoPlayer
+                val recoverableLive = error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW ||
+                    generateSequence(error as Throwable) { it.cause }
+                        .any { it.javaClass.simpleName == "PlaylistResetException" }
+                if (player != null && recoverableLive && liveRecoveries < 4) {
+                    liveRecoveries++
+                    Log.w(TAG, "Recovering live playback #$liveRecoveries")
+                    player.seekToDefaultPosition()
+                    player.prepare()
+                    player.playWhenReady = true
+                    return
+                }
+                val code = httpStatus(error)
+                val uri = activeUri
+                if (player != null && uri != null && (code == 403 || code == 404) && !triedPageHeaders) {
+                    val withPage = pageHeadersForRetry(activeHeaders, uri)
+                    if (withPage != null) {
+                        triedPageHeaders = true
+                        activeHeaders = withPage
+                        Log.i(TAG, "Retrying with page Origin/Referer after HTTP $code")
+                        prepareActiveSource(appContext)
+                        player.playWhenReady = true
+                        return
+                    }
+                }
+                val badContainer = error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED ||
+                    error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED ||
+                    error.errorCode == PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED ||
+                    code == 404
+                if (player != null && uri != null && badContainer && !triedOtherFormat &&
+                    activeContentType != C.CONTENT_TYPE_DASH
+                ) {
+                    triedOtherFormat = true
+                    activeContentType = if (activeContentType == C.CONTENT_TYPE_HLS) {
+                        C.CONTENT_TYPE_OTHER
+                    } else {
+                        C.CONTENT_TYPE_HLS
+                    }
+                    Log.i(TAG, "Retrying with fallback contentType=$activeContentType")
+                    prepareActiveSource(appContext)
+                    player.playWhenReady = true
+                    return
+                }
                 eventSink.error("VideoError", "Video player had error $error", "")
             }
         })

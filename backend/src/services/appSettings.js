@@ -14,15 +14,15 @@ const DEFAULTS = {
   player: {
     engine: 'auto',            // auto (best for each link type) | exo (ExoPlayer) | webview (Shaka in a WebView) | basic
     fallbackEngine: true,      // if an engine fails, switch straight to the next one before showing an error
-    userAgent: 'MixMax/1.0 (Android)',
+    userAgent: 'Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.6723.107 Mobile Safari/537.36',
     retries: 3,                // rounds through all engines after every engine failed
     retryDelaySeconds: 2,      // grows: 2s, 4s, 6s ...
     startTimeoutSeconds: 15,   // no picture within this time counts as a failure (then the next engine)
     liveStream: true,
-    minBufferMs: 15000,
-    maxBufferMs: 50000,
-    bufferForPlaybackMs: 2500,
-    bufferForPlaybackAfterRebufferMs: 5000,
+    minBufferMs: 25000,
+    maxBufferMs: 60000,
+    bufferForPlaybackMs: 500,
+    bufferForPlaybackAfterRebufferMs: 1500,
     mediumMaxHeight: 540,      // "Wastani" picks the best variant at or below this height
     allowExternal: true,       // users may choose VLC / MX Player in Settings
     errorMessage: 'Kituo hakipatikani kwa sasa. Jaribu tena baadaye.',
