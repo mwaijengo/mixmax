@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart' hide Category;
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../core/api.dart';
+import '../core/live_fixtures_feed.dart';
 import '../models/models.dart';
 import '../player/embed_api_resolver.dart';
 import '../player/playback_http_headers.dart';
@@ -15,6 +16,7 @@ class AppState extends ChangeNotifier {
   AppState(this.api);
 
   final Api api;
+  final LiveFixturesFeed _liveFeed = LiveFixturesFeed();
   late SharedPreferences _prefs;
 
   // Session
@@ -29,6 +31,22 @@ class AppState extends ChangeNotifier {
   List<Channel> channels = [];
   List<Category> categories = [];
   List<Plan> plans = [];
+  List<Offer> activeOffers = [];
+  final Set<int> _dismissedOfferIds = {};
+
+  /// First active, unexpired, unclaimed offer with remaining slots.
+  Offer? get currentOffer {
+    for (final o in activeOffers) {
+      if (o.isAvailable) return o;
+    }
+    return null;
+  }
+
+  bool isOfferPopupDismissed(int offerId) => _dismissedOfferIds.contains(offerId);
+
+  void dismissOfferPopup(int offerId) {
+    if (_dismissedOfferIds.add(offerId)) notifyListeners();
+  }
 
   bool loading = true;
   String? error;
@@ -47,7 +65,7 @@ class AppState extends ChangeNotifier {
   void goToTab(int i) => tab.value = i;
   void goToPayments({String? planId}) {
     pendingPlanId = planId;
-    tab.value = 3;
+    tab.value = 4;
   }
 
   Channel? channelById(int? id) {
@@ -75,7 +93,7 @@ class AppState extends ChangeNotifier {
     notifyListeners();
     try {
       await _ensureSession();
-      await Future.wait([loadHome(), loadMe(), _loadConfig(), _loadCategories(), _loadPlans()]);
+      await Future.wait([loadHome(), loadMe(), _loadConfig(), _loadCategories(), _loadPlans(), loadOffers()]);
     } on ApiException catch (e) {
       error = e.message;
     } catch (e) {
@@ -156,6 +174,69 @@ class AppState extends ChangeNotifier {
 
   Future<void> _loadPlans() async {
     plans = (await api.get('/plans') as List).map((e) => Plan.fromJson(e as Map<String, dynamic>)).toList();
+  }
+
+  /// Fetches active, unclaimed offers for this user. Never throws so older servers stay safe.
+  Future<void> loadOffers() async {
+    try {
+      final res = await api.get('/offers/active') as List;
+      activeOffers = res
+          .map((e) => Offer.fromJson(Map<String, dynamic>.from(e as Map)))
+          .where((o) => o.isAvailable)
+          .toList();
+      final validIds = activeOffers.map((o) => o.id).toSet();
+      _dismissedOfferIds.removeWhere((id) => !validIds.contains(id));
+      notifyListeners();
+    } catch (_) {
+      // Keep last known offers or empty if server doesn't support /offers/active yet.
+    }
+  }
+
+  /// Claims a free offer immediately and removes it so it never shows again to this user.
+  Future<({String message, Subscription? subscription})> claimFreeOffer(int offerId) async {
+    final res = await api.post('/offers/$offerId/claim', const {}) as Map<String, dynamic>;
+    final sub = res['subscription'];
+    if (sub is Map<String, dynamic>) {
+      subscription = Subscription.fromJson(sub);
+    }
+    activeOffers.removeWhere((o) => o.id == offerId);
+    _dismissedOfferIds.remove(offerId);
+    notifyListeners();
+    loadMe().catchError((_) {});
+    return (
+      message: (res['message'] as String?) ?? 'Hongera! Umepata ofa yako.',
+      subscription: subscription,
+    );
+  }
+
+  /// Starts Mobile Money payment for a discounted paid offer.
+  Future<Payment> startOfferPayment(
+    int offerId, {
+    required String network,
+    required String phone,
+    required String name,
+  }) async {
+    final res = await api.post('/offers/$offerId/claim', {
+      'network': network,
+      'phone': phone,
+      'name': name,
+    }) as Map<String, dynamic>;
+    final payment = res['payment'];
+    if (payment is! Map) {
+      throw ApiException(500, 'invalid_response', 'Imeshindwa kuanzisha malipo ya ofa.');
+    }
+    return Payment.fromJson(Map<String, dynamic>.from(payment));
+  }
+
+  /// Marks a paid offer as claimed once payment succeeds, so it never shows again to this user.
+  Future<void> markOfferClaimed(int offerId) async {
+    activeOffers.removeWhere((o) => o.id == offerId);
+    _dismissedOfferIds.remove(offerId);
+    notifyListeners();
+    await Future.wait([
+      loadMe().catchError((_) {}),
+      loadOffers(),
+    ]);
   }
 
   Future<List<Channel>> searchChannels({String? category, String? q}) async {
@@ -248,15 +329,105 @@ class AppState extends ChangeNotifier {
     return res == null ? null : Fixture.fromJson(res as Map<String, dynamic>);
   }
 
-  Future<(String today, List<FixtureDay> days)> fixtureDays() async {
-    final res = await api.get('/fixtures/days', query: {'count': '5'}) as Map<String, dynamic>;
-    final days = (res['days'] as List).map((e) => FixtureDay(e['date'] as String, e['matches'] as int)).toList();
-    return (res['today'] as String, days);
+  static String _ymd(DateTime dt) {
+    final l = dt.toLocal();
+    return '${l.year.toString().padLeft(4, '0')}-${l.month.toString().padLeft(2, '0')}-${l.day.toString().padLeft(2, '0')}';
   }
 
-  Future<List<FixtureGroup>> fixtures(String date) async {
-    final res = await api.get('/fixtures', query: {'date': date}) as Map<String, dynamic>;
-    return (res['groups'] as List).map((e) => FixtureGroup.fromJson(e as Map<String, dynamic>)).toList();
+  /// Continuous date strip (Yesterday, Today, Tomorrow, + next 5 days) with match/live counts.
+  Future<(String today, List<FixtureDay> days)> fixtureDays() async {
+    final now = DateTime.now();
+    final localToday = _ymd(now);
+    final window = <String>[
+      for (var offset = -1; offset <= 6; offset++) _ymd(now.add(Duration(days: offset))),
+    ];
+
+    Map<String, dynamic>? backendRes;
+    try {
+      backendRes = await api.get(
+        '/fixtures/days',
+        query: {'count': '8', 'includeYesterday': '1'},
+      ) as Map<String, dynamic>;
+    } catch (_) {
+      backendRes = null;
+    }
+
+    final backendByDate = <String, FixtureDay>{};
+    if (backendRes != null && backendRes['days'] is List) {
+      for (final e in backendRes['days'] as List) {
+        if (e is Map && e['date'] != null) {
+          final d = e['date'].toString();
+          backendByDate[d] = FixtureDay(
+            d,
+            (e['matches'] as num?)?.toInt() ?? 0,
+            live: (e['live'] as num?)?.toInt() ?? 0,
+            upcoming: (e['upcoming'] as num?)?.toInt() ?? 0,
+          );
+        }
+      }
+    }
+
+    final today = (backendRes?['today'] as String?) ?? localToday;
+    final days = [
+      for (final ymd in window) backendByDate[ymd] ?? FixtureDay(ymd, 0),
+    ];
+    return (today, days);
+  }
+
+  /// Fixtures for a specific local date (`YYYY-MM-DD`), merging MixMax backend
+  /// (admin channels & manual fixtures) with real-time live ESPN scores & schedules.
+  Future<List<FixtureGroup>> fixtures(String date, {bool forceLive = false}) async {
+    Future<List<FixtureGroup>> fromBackend() async {
+      try {
+        final res = await api.get('/fixtures', query: {'date': date}) as Map<String, dynamic>;
+        return (res['groups'] as List)
+            .map((e) => FixtureGroup.fromJson(e as Map<String, dynamic>))
+            .toList();
+      } catch (_) {
+        return const [];
+      }
+    }
+
+    Future<List<FixtureGroup>> fromLiveFeed() async {
+      try {
+        return await _liveFeed.fixturesForLocalDate(date, force: forceLive);
+      } catch (_) {
+        return const [];
+      }
+    }
+
+    final results = await Future.wait([fromBackend(), fromLiveFeed()]);
+    return LiveFixturesFeed.mergeGroups(results[0], results[1]);
+  }
+
+  /// All currently live matches right now across all leagues.
+  Future<List<FixtureGroup>> liveFixtures({bool force = false}) async {
+    Future<List<FixtureGroup>> fromBackend() async {
+      try {
+        final res = await api.get('/fixtures/live') as Map<String, dynamic>;
+        return (res['groups'] as List)
+            .map((e) => FixtureGroup.fromJson(e as Map<String, dynamic>))
+            .toList();
+      } catch (_) {
+        return const [];
+      }
+    }
+
+    Future<List<FixtureGroup>> fromLiveFeed() async {
+      try {
+        return await _liveFeed.liveNow(force: force);
+      } catch (_) {
+        return const [];
+      }
+    }
+
+    final results = await Future.wait([fromBackend(), fromLiveFeed()]);
+    final merged = LiveFixturesFeed.mergeGroups(results[0], results[1]);
+    return [
+      for (final g in merged)
+        if (g.fixtures.any((f) => f.isLive))
+          FixtureGroup(g.league, g.fixtures.where((f) => f.isLive).toList()),
+    ];
   }
 
   Future<(League, List<Fixture>)> leagueFixtures(String leagueId) async {

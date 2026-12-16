@@ -19,9 +19,7 @@ dependencies:
   url_launcher: ^6.3.1
   package_info_plus: ^8.1.0
   android_intent_plus: ^5.2.0
-  better_player_plus: ^1.0.8
-  webview_flutter: ^4.14.1
-  webview_flutter_android: ^4.14.1
+  flutter_inappwebview: ^6.2.0-beta.3
 
 dev_dependencies:
   flutter_test:
@@ -40,8 +38,3 @@ flutter_launcher_icons:
   image_path: assets/icon.png
   adaptive_icon_background: "#0B0B0D"
   adaptive_icon_foreground: assets/icon.png
-
-dependency_overrides:
-  # Local copy: built against media3 1.9.2 (the version video_player_android brings in).
-  better_player_plus:
-    path: packages/better_player_plus

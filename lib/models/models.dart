@@ -1,3 +1,6 @@
+import 'dart:convert';
+
+import '../player/cdn_token_headers.dart';
 import '../player/playback_http_headers.dart';
 
 DateTime? _date(dynamic v) => v == null ? null : DateTime.tryParse(v.toString());
@@ -90,21 +93,51 @@ class StreamInfo {
 
   bool get isYouTube => youTubeId != null;
   bool get isHls => format == 'hls' || (format == 'auto' && url.toLowerCase().contains('.m3u8'));
-  bool get isGateway => isGatewayPlaybackUrl(url);
+  bool get isDirectMedia =>
+      !isYouTube &&
+      (format == 'hls' ||
+          format == 'dash' ||
+          isDirectMediaUrl(url) ||
+          CdnTokenHeaders.isTokenizedCdnUrl(url));
+  bool get isGateway =>
+      !isYouTube &&
+      format != 'hls' &&
+      format != 'dash' &&
+      (isGatewayPlaybackUrl(url) || isPublicEmbedService(url));
 
   /// Only a plain link (no DRM, no gateway page, no special headers) can be handed to an outside player.
   bool get externalFriendly =>
       drm == null && !isGateway && headers.keys.every((k) => k.toLowerCase() == 'user-agent');
 
-  factory StreamInfo.fromJson(Map<String, dynamic> j) => StreamInfo(
-        url: j['url'].toString(),
-        format: (j['format'] ?? 'auto').toString(),
-        drm: j['drm'] is Map ? DrmInfo.fromJson(Map<String, dynamic>.from(j['drm'] as Map)) : null,
-        headers: {
-          for (final e in ((j['headers'] as Map?) ?? const {}).entries)
-            if (e.value != null && e.value.toString().isNotEmpty) e.key.toString(): e.value.toString(),
-        },
-      );
+  factory StreamInfo.fromJson(Map<String, dynamic> j) {
+    var drm = j['drm'] is Map ? DrmInfo.fromJson(Map<String, dynamic>.from(j['drm'] as Map)) : null;
+    final headers = <String, String>{
+      for (final e in ((j['headers'] as Map?) ?? const {}).entries)
+        if (e.value != null && e.value.toString().isNotEmpty) e.key.toString(): e.value.toString(),
+    };
+    // Fallback if backend stores custom headers JSON inside drm.licenseUrl (matches JamboPlus).
+    final lic = drm?.licenseUrl?.trim() ?? '';
+    if (lic.startsWith('{')) {
+      try {
+        final decoded = jsonDecode(lic);
+        if (decoded is Map) {
+          final ref = (decoded['ref'] ?? decoded['referer'])?.toString().trim() ?? '';
+          final orig = (decoded['orig'] ?? decoded['origin'])?.toString().trim() ?? '';
+          final ua = (decoded['ua'] ?? decoded['userAgent'])?.toString().trim() ?? '';
+          if (ref.isNotEmpty) headers.putIfAbsent('Referer', () => ref);
+          if (orig.isNotEmpty) headers.putIfAbsent('Origin', () => orig);
+          if (ua.isNotEmpty) headers.putIfAbsent('User-Agent', () => ua);
+          drm = drm!.keys.isNotEmpty ? DrmInfo(type: drm.type, keys: drm.keys) : null;
+        }
+      } catch (_) {}
+    }
+    return StreamInfo(
+      url: j['url'].toString(),
+      format: (j['format'] ?? 'auto').toString(),
+      drm: drm,
+      headers: headers,
+    );
+  }
 }
 
 class DrmInfo {
@@ -216,6 +249,7 @@ class Fixture {
   });
 
   bool get isLive => status == 'live';
+  bool get isScheduled => status == 'scheduled';
   bool get isFinished => status == 'finished';
 
   factory Fixture.fromJson(Map<String, dynamic> j) => Fixture(
@@ -246,7 +280,9 @@ class FixtureGroup {
 class FixtureDay {
   final String date; // YYYY-MM-DD
   final int matches;
-  FixtureDay(this.date, this.matches);
+  final int live;
+  final int upcoming;
+  FixtureDay(this.date, this.matches, {this.live = 0, this.upcoming = 0});
 }
 
 class Plan {
@@ -321,6 +357,86 @@ class Payment {
       );
   bool get isPending => status == 'pending';
   bool get isSuccess => status == 'success';
+}
+
+/// Time-limited promotional offer created by admin (free or discounted viewing time).
+class Offer {
+  final int id;
+  final String name;
+  final String description;
+  final int durationValue;
+  /// hours | days | weeks | months
+  final String durationUnit;
+  final bool isFree;
+  final int price;
+  final int? originalPrice;
+  final int maxClaims;
+  final int claimedCount;
+  final int remaining;
+  final DateTime expiresAt;
+  final bool isActive;
+
+  Offer({
+    required this.id,
+    required this.name,
+    this.description = '',
+    required this.durationValue,
+    required this.durationUnit,
+    required this.isFree,
+    required this.price,
+    this.originalPrice,
+    required this.maxClaims,
+    required this.claimedCount,
+    required this.remaining,
+    required this.expiresAt,
+    this.isActive = true,
+  });
+
+  bool get isExpired => !expiresAt.isAfter(DateTime.now());
+  bool get isAvailable => isActive && !isExpired && remaining > 0;
+
+  Duration get timeLeft {
+    final d = expiresAt.difference(DateTime.now());
+    return d.isNegative ? Duration.zero : d;
+  }
+
+  double get remainingFraction => maxClaims <= 0 ? 0.0 : (remaining / maxClaims).clamp(0.0, 1.0);
+
+  int? get discountPercent {
+    if (isFree || originalPrice == null || originalPrice! <= price || price <= 0) return null;
+    return (((originalPrice! - price) / originalPrice!) * 100).round().clamp(1, 99);
+  }
+
+  String get durationLabel {
+    return switch (durationUnit) {
+      'hours' => durationValue == 1 ? 'Saa 1' : 'Masaa $durationValue',
+      'days' => 'Siku $durationValue',
+      'weeks' => 'Wiki $durationValue',
+      'months' => durationValue == 1 ? 'Mwezi 1' : 'Miezi $durationValue',
+      _ => '$durationValue $durationUnit',
+    };
+  }
+
+  factory Offer.fromJson(Map<String, dynamic> j) {
+    final maxC = _int(j['maxClaims'], 0);
+    final claimedC = _int(j['claimedCount'], 0);
+    final rem = j['remaining'] != null ? _int(j['remaining'], 0) : (maxC - claimedC).clamp(0, maxC);
+    return Offer(
+      id: _int(j['id'], 0),
+      name: _str(j['name'], 'Ofa Maalum'),
+      description: _str(j['description'], ''),
+      durationValue: _int(j['durationValue'], 1),
+      durationUnit: _str(j['durationUnit'], 'days'),
+      isFree: j['isFree'] == true,
+      price: _int(j['price'], 0),
+      originalPrice: j['originalPrice'] == null ? null : _int(j['originalPrice'], 0),
+      maxClaims: maxC,
+      claimedCount: claimedC,
+      remaining: rem,
+      expiresAt: _date(j['expiresAt']) ?? DateTime.now(),
+      isActive: j['isActive'] != false,
+    );
+  }
 }
 
 /// Remote app config (support contacts, versions, texts).

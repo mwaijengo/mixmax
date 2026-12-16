@@ -9,7 +9,7 @@ function activeSubscription(userId) {
   if (!row) return null;
   return {
     planId: row.plan_id,
-    planName: row.plan_name,
+    planName: (row.plan_id === 'offer' && row.note) ? row.note : row.plan_name,
     price: row.price,
     startsAt: row.starts_at,
     expiresAt: row.expires_at,
@@ -97,4 +97,29 @@ const grantTime = db.transaction((userId, { amount, unit, mode = 'extend', planI
   return activeSubscription(userId);
 });
 
-module.exports = { activeSubscription, grantPlan, grantTime, UNITS };
+/**
+ * Grants a promotional offer to a user, stacking its exact duration (hours/days/weeks/months)
+ * onto the end of any existing active subscription so users never lose remaining time.
+ */
+const grantOffer = db.transaction((userId, offer, paymentId = null) => {
+  const unit = String(offer.duration_unit || 'days').toLowerCase();
+  const amount = Number(offer.duration_value);
+  if (!UNITS[unit] || !Number.isInteger(amount) || amount < 1) {
+    throw new Error('invalid offer duration');
+  }
+  const now = new Date();
+  const nowIso = now.toISOString();
+  const latest = db
+    .prepare('SELECT MAX(expires_at) AS exp FROM subscriptions WHERE user_id = ? AND expires_at > ?')
+    .get(userId, nowIso)?.exp;
+  const start = latest ? new Date(latest) : now;
+  const end = shift(start, amount, unit, 1);
+  const note = String(offer.name || 'Ofa Maalum').trim().slice(0, 200);
+  db.prepare(
+    `INSERT INTO subscriptions (user_id, plan_id, payment_id, starts_at, expires_at, source, note)
+     VALUES (?, 'offer', ?, ?, ?, 'offer', ?)`,
+  ).run(userId, paymentId ?? null, start.toISOString(), end.toISOString(), note);
+  return activeSubscription(userId);
+});
+
+module.exports = { activeSubscription, grantPlan, grantTime, grantOffer, UNITS };

@@ -3,11 +3,12 @@ import 'dart:convert';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mixmax/models/models.dart';
 import 'package:mixmax/player/cdn_token_headers.dart';
+import 'package:mixmax/player/embed_api_resolver.dart';
 import 'package:mixmax/player/gateway_stream_extractor.dart';
 import 'package:mixmax/player/playback_http_headers.dart';
 
 void main() {
-  group('YouTube URL parsing', () {
+  group('YouTube & public embed URL parsing', () {
     test('extracts ID from all YouTube URL variants', () {
       expect(extractYouTubeVideoId('https://www.youtube.com/watch?v=dQw4w9WgXcQ'), 'dQw4w9WgXcQ');
       expect(extractYouTubeVideoId('https://youtu.be/dQw4w9WgXcQ?si=abc123'), 'dQw4w9WgXcQ');
@@ -21,7 +22,7 @@ void main() {
       expect(extractYouTubeVideoId('https://cdn.example.com/live/index.m3u8'), isNull);
     });
 
-    test('StreamInfo routes YouTube links exclusively to youtube engine', () {
+    test('StreamInfo routes YouTube links exclusively to youtube engine with clean headers', () {
       final stream = StreamInfo(url: 'https://www.youtube.com/live/jfKfPfyJRdk');
       expect(stream.isYouTube, isTrue);
       expect(stream.youTubeId, 'jfKfPfyJRdk');
@@ -30,6 +31,23 @@ void main() {
         PlayerEngines.orderFor(stream, const PlayerSettings(), 'auto'),
         const ['youtube'],
       );
+      final headers = mergePlaybackHeaders('https://www.youtube.com/embed/jfKfPfyJRdk');
+      expect(headers['User-Agent'], playbackChromeUserAgent);
+      expect(headers.containsKey('X-Requested-With'), isFalse);
+      expect(headers.containsKey('Origin'), isFalse);
+    });
+
+    test('public embed services (Vimeo/Dailymotion) route to webview without X-Requested-With', () {
+      const vimeo = 'https://vimeo.com/123456789';
+      expect(isPublicEmbedService(vimeo), isTrue);
+      expect(EmbedApiResolver.isGatewayUrl(vimeo), isFalse);
+      final stream = StreamInfo(url: vimeo);
+      expect(stream.isGateway, isTrue);
+      expect(PlayerEngines.orderFor(stream, const PlayerSettings(), 'auto'), const ['webview']);
+      final wvHeaders = webViewLoadHeaders(mergePlaybackHeaders(vimeo), vimeo);
+      expect(wvHeaders.containsKey('X-Requested-With'), isFalse);
+      expect(wvHeaders.containsKey('User-Agent'), isFalse);
+      expect(wvHeaders.containsKey('Origin'), isFalse);
     });
   });
 
@@ -43,9 +61,10 @@ void main() {
       expect(headers.containsKey('Referer'), isFalse);
     });
 
-    test('replaces legacy MixMax/1.0 fallback User-Agent with Chrome Mobile UA', () {
+    test('replaces legacy MixMax/1.0 fallback or channel User-Agent with Chrome Mobile UA', () {
       final headers = mergePlaybackHeaders(
         'https://cdn.example/live/stream.m3u8',
+        fromApi: {'User-Agent': 'MixMax/1.0 (Android)'},
         fallbackUserAgent: 'MixMax/1.0 (Android)',
       );
       expect(headers['User-Agent'], playbackChromeUserAgent);
@@ -79,6 +98,23 @@ void main() {
       expect(stream.externalFriendly, isFalse);
     });
 
+    test('extracts JSON headers stored inside drm.licenseUrl (JamboPlus compatibility)', () {
+      final stream = StreamInfo.fromJson({
+        'url': 'https://cdn.example/live/ch1.m3u8',
+        'format': 'hls',
+        'drm': {
+          'type': 'widevine',
+          'licenseUrl': '{"ref":"https://portal.example/","orig":"https://portal.example","ua":"CustomUA/1.0"}',
+          'keys': [],
+        },
+        'headers': {},
+      });
+      expect(stream.headers['Referer'], 'https://portal.example/');
+      expect(stream.headers['Origin'], 'https://portal.example');
+      expect(stream.headers['User-Agent'], 'CustomUA/1.0');
+      expect(stream.drm, isNull);
+    });
+
     test('decodes tokenized Azam/Nagra tok_<jwt> Referer and Origin', () {
       final payload = base64Url
           .encode(utf8.encode(jsonEncode({'url': 'https://azam.example/watch'})))
@@ -101,14 +137,21 @@ void main() {
       expect(pageRetryHeaders(retry, 'https://cdn.example:8443/live/ch.m3u8'), isNull);
     });
 
-    test('classifies direct IPTV vs PHP/HTML gateways accurately', () {
+    test('classifies direct IPTV vs PHP/HTML/HTTPS web pages accurately (matching JamboPlus)', () {
       expect(isDirectMediaUrl('http://10.0.0.8:8080/live/user/pass/1'), isTrue);
       expect(isGatewayPlaybackUrl('http://10.0.0.8:8080/live/user/pass/1'), isFalse);
+      expect(isDirectMediaUrl('https://iptv.example/channel/azam1'), isTrue);
       expect(isGatewayPlaybackUrl('https://play.example/player.php?id=1'), isTrue);
       expect(isGatewayPlaybackUrl('https://embed.example/embed/channel1'), isTrue);
+      expect(isGatewayPlaybackUrl('https://watch.example/watch/azam1'), isTrue);
 
       final gw = StreamInfo(url: 'https://play.example/player.php?id=1');
       expect(PlayerEngines.orderFor(gw, const PlayerSettings(), 'auto'), const ['webview']);
+
+      // Explicit format override keeps extension-less HTTPS streams on ExoPlayer.
+      final explicitHls = StreamInfo(url: 'https://cdn.example/stream/123', format: 'hls');
+      expect(explicitHls.isGateway, isFalse);
+      expect(PlayerEngines.orderFor(explicitHls, const PlayerSettings(), 'auto').first, 'exo');
     });
   });
 

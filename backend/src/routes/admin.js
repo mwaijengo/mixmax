@@ -8,6 +8,7 @@ const db = require('../db');
 const config = require('../config');
 const { requireAdmin, signAdmin, safeEqual } = require('../middleware/auth');
 const { grantPlan, grantTime, activeSubscription } = require('../services/subscription');
+const S = require('../services/serializers');
 const { settle } = require('./payments');
 const appSettings = require('../services/appSettings');
 
@@ -124,6 +125,7 @@ for (const table of Object.keys(TABLES)) {
       const info = db.prepare(`INSERT INTO ${table} (${keys.join(',')}) VALUES (${keys.map(() => '?').join(',')})`)
         .run(...keys.map((k) => data[k]));
       const id = data[pk] ?? info.lastInsertRowid;
+      if (table === 'channels' || table === 'categories' || table === 'banners' || table === 'plans') db.flush('TRUNCATE');
       res.status(201).json(db.prepare(`SELECT * FROM ${table} WHERE ${pk} = ?`).get(id));
     } catch (e) {
       res.status(400).json({ error: e.message });
@@ -140,6 +142,7 @@ for (const table of Object.keys(TABLES)) {
       const info = db.prepare(`UPDATE ${table} SET ${keys.map((k) => `${k} = ?`).join(',')} WHERE ${pk} = ?`)
         .run(...keys.map((k) => data[k]), req.params.id);
       if (!info.changes) return res.status(404).json({ error: 'not found' });
+      if (table === 'channels' || table === 'categories' || table === 'banners' || table === 'plans') db.flush('TRUNCATE');
       res.json(db.prepare(`SELECT * FROM ${table} WHERE ${pk} = ?`).get(req.params.id));
     } catch (e) {
       res.status(400).json({ error: e.message });
@@ -148,6 +151,7 @@ for (const table of Object.keys(TABLES)) {
 
   r.delete(`/${table}/:id`, (req, res) => {
     const info = db.prepare(`DELETE FROM ${table} WHERE ${pk} = ?`).run(req.params.id);
+    if (info.changes && (table === 'channels' || table === 'categories' || table === 'banners' || table === 'plans')) db.flush('TRUNCATE');
     info.changes ? res.json({ ok: true }) : res.status(404).json({ error: 'not found' });
   });
 }
@@ -465,6 +469,109 @@ r.post('/notifications', (req, res) => {
 
 r.delete('/notifications/:id', (req, res) => {
   const info = db.prepare('DELETE FROM notifications WHERE id = ?').run(req.params.id);
+  info.changes ? res.json({ ok: true }) : res.status(404).json({ error: 'not found' });
+});
+
+/* ---------- Promotional Flash Offers (Ofa) ---------- */
+const OFFER_UNITS = { hours: 8760, days: 1825, weeks: 260, months: 60 };
+
+function validateOfferBody(body, partial = false) {
+  const out = {};
+  if (!partial || body.name !== undefined) {
+    const name = String(body.name || '').trim().slice(0, 80);
+    if (!name) throw new Error('Weka jina la ofa');
+    out.name = name;
+  }
+  if (body.description !== undefined) {
+    out.description = String(body.description || '').trim().slice(0, 240) || null;
+  }
+  if (!partial || body.duration_unit !== undefined || body.duration_value !== undefined) {
+    const unit = String(body.duration_unit || 'days').trim().toLowerCase();
+    const maxVal = OFFER_UNITS[unit];
+    if (!maxVal) throw new Error('duration_unit must be hours, days, weeks or months');
+    const val = Number(body.duration_value);
+    if (!Number.isInteger(val) || val < 1 || val > maxVal) {
+      throw new Error(`duration_value must be 1–${maxVal} ${unit}`);
+    }
+    out.duration_unit = unit;
+    out.duration_value = val;
+  }
+  if (!partial || body.is_free !== undefined || body.price !== undefined) {
+    const isFree = body.is_free === true || body.is_free === 1 || body.is_free === 'true';
+    const price = isFree ? 0 : Math.round(Number(body.price || 0));
+    if (!isFree && (!Number.isFinite(price) || price < 100 || price > 10000000)) {
+      throw new Error('Weka bei sahihi (Tsh 100+) au chagua Bure');
+    }
+    out.is_free = isFree ? 1 : 0;
+    out.price = isFree ? 0 : price;
+  }
+  if (body.original_price !== undefined) {
+    const orig = body.original_price === null || body.original_price === '' ? null : Math.round(Number(body.original_price));
+    if (orig !== null && (!Number.isFinite(orig) || orig < 0)) throw new Error('original_price invalid');
+    out.original_price = orig;
+  }
+  if (!partial || body.max_claims !== undefined) {
+    const maxClaims = Number(body.max_claims);
+    if (!Number.isInteger(maxClaims) || maxClaims < 1 || maxClaims > 1000000) {
+      throw new Error('Weka idadi ya watumiaji (1–1,000,000)');
+    }
+    out.max_claims = maxClaims;
+  }
+  if (!partial || body.expires_at !== undefined) {
+    const dt = new Date(body.expires_at);
+    if (isNaN(dt.getTime())) throw new Error('Weka muda sahihi wa ofa kuisha');
+    if (!partial && dt.getTime() <= Date.now()) throw new Error('Muda wa ofa kuisha lazima uwe mbele ya sasa');
+    out.expires_at = dt.toISOString();
+  }
+  if (body.is_active !== undefined) {
+    out.is_active = body.is_active === true || body.is_active === 1 || body.is_active === 'true' ? 1 : 0;
+  } else if (!partial) {
+    out.is_active = 1;
+  }
+  return out;
+}
+
+r.get('/offers', (_req, res) => {
+  const rows = db.prepare('SELECT * FROM offers ORDER BY id DESC LIMIT 100').all();
+  res.json(rows.map(S.offer));
+});
+
+r.post('/offers', (req, res) => {
+  let data;
+  try {
+    data = validateOfferBody(req.body || {}, false);
+  } catch (e) {
+    return res.status(400).json({ error: e.message });
+  }
+  const cols = Object.keys(data);
+  const info = db
+    .prepare(`INSERT INTO offers (${cols.join(',')}) VALUES (${cols.map(() => '?').join(',')})`)
+    .run(...cols.map((k) => data[k]));
+  db.flush('TRUNCATE');
+  const row = db.prepare('SELECT * FROM offers WHERE id = ?').get(info.lastInsertRowid);
+  res.status(201).json(S.offer(row));
+});
+
+r.patch('/offers/:id', (req, res) => {
+  const existing = db.prepare('SELECT * FROM offers WHERE id = ?').get(req.params.id);
+  if (!existing) return res.status(404).json({ error: 'not found' });
+  let data;
+  try {
+    data = validateOfferBody(req.body || {}, true);
+  } catch (e) {
+    return res.status(400).json({ error: e.message });
+  }
+  const cols = Object.keys(data);
+  if (!cols.length) return res.status(400).json({ error: 'empty body' });
+  db.prepare(`UPDATE offers SET ${cols.map((k) => `${k} = ?`).join(',')} WHERE id = ?`)
+    .run(...cols.map((k) => data[k]), req.params.id);
+  db.flush('TRUNCATE');
+  res.json(S.offer(db.prepare('SELECT * FROM offers WHERE id = ?').get(req.params.id)));
+});
+
+r.delete('/offers/:id', (req, res) => {
+  const info = db.prepare('DELETE FROM offers WHERE id = ?').run(req.params.id);
+  if (info.changes) db.flush('TRUNCATE');
   info.changes ? res.json({ ok: true }) : res.status(404).json({ error: 'not found' });
 });
 

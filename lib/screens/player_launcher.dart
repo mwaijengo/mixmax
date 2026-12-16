@@ -9,6 +9,7 @@ import '../core/api.dart';
 import '../core/theme.dart';
 import '../models/models.dart';
 import '../state/app_state.dart';
+import '../state/radio_controller.dart';
 import '../widgets/common.dart';
 import 'player_screen.dart';
 
@@ -19,6 +20,8 @@ Future<void> openChannel(BuildContext context, Channel channel) async {
   if (!channel.isFree && !state.isSubscribed) {
     return showPaywall(context, channel);
   }
+  // Pause live radio before starting TV playback so audio streams never clash.
+  context.read<RadioController>().pause();
   // DRM channels only play inside MixMax: outside players can't get the keys.
   // Start fetching the stream now, while the player screen animates in.
   state.prefetchStream(channel.id);

@@ -7,7 +7,7 @@ const S = require('../services/serializers');
 const { requireUser } = require('../middleware/auth');
 const { getProvider, enabledNetworks, normalizePhone } = require('../payments');
 const appSettings = require('../services/appSettings');
-const { grantPlan } = require('../services/subscription');
+const { grantPlan, grantOffer } = require('../services/subscription');
 
 const r = express.Router();
 
@@ -18,7 +18,24 @@ const settle = db.transaction(({ reference, success, providerRef, message }) => 
   db.prepare(`UPDATE payments SET status = ?, provider_ref = COALESCE(?, provider_ref), message = ?,
               updated_at = datetime('now') WHERE id = ?`)
     .run(success ? 'success' : 'failed', providerRef || null, message || null, p.id);
-  if (success) grantPlan(p.user_id, p.plan_id, p.id);
+  if (success) {
+    if (p.offer_id) {
+      const offer = db.prepare('SELECT * FROM offers WHERE id = ?').get(p.offer_id);
+      if (offer) {
+        const claim = db
+          .prepare('INSERT OR IGNORE INTO offer_claims (offer_id, user_id, payment_id) VALUES (?, ?, ?)')
+          .run(offer.id, p.user_id, p.id);
+        if (claim.changes > 0) {
+          db.prepare('UPDATE offers SET claimed_count = claimed_count + 1 WHERE id = ?').run(offer.id);
+        }
+        grantOffer(p.user_id, offer, p.id);
+      } else {
+        grantPlan(p.user_id, p.plan_id, p.id);
+      }
+    } else {
+      grantPlan(p.user_id, p.plan_id, p.id);
+    }
+  }
   return db.prepare('SELECT * FROM payments WHERE id = ?').get(p.id);
 });
 

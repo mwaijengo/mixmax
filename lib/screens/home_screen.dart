@@ -8,10 +8,60 @@ import '../core/theme.dart';
 import '../models/models.dart';
 import '../state/app_state.dart';
 import '../widgets/common.dart';
+import '../widgets/offer_popup.dart';
 import 'player_launcher.dart';
 
-class HomeScreen extends StatelessWidget {
+class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});
+
+  @override
+  State<HomeScreen> createState() => _HomeScreenState();
+}
+
+class _HomeScreenState extends State<HomeScreen> {
+  final Set<int> _autoShownIds = {};
+  bool _popupOpen = false;
+  Timer? _offerPoll;
+
+  @override
+  void initState() {
+    super.initState();
+    _offerPoll = Timer.periodic(const Duration(seconds: 30), (_) {
+      if (mounted) context.read<AppState>().loadOffers();
+    });
+  }
+
+  @override
+  void dispose() {
+    _offerPoll?.cancel();
+    super.dispose();
+  }
+
+  void _maybeAutoShowOffer(AppState s, Offer? offer) {
+    if (offer == null || _popupOpen || !offer.isAvailable) return;
+    if (s.tab.value != 0) return;
+    if (_autoShownIds.contains(offer.id) || s.isOfferPopupDismissed(offer.id)) return;
+    _autoShownIds.add(offer.id);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      Future.delayed(const Duration(milliseconds: 450), () {
+        if (!mounted || _popupOpen) return;
+        final current = context.read<AppState>().currentOffer;
+        if (current == null || current.id != offer.id || !current.isAvailable) return;
+        if (context.read<AppState>().tab.value != 0) return;
+        _openOffer(current);
+      });
+    });
+  }
+
+  Future<void> _openOffer(Offer offer) async {
+    if (_popupOpen || !mounted) return;
+    setState(() => _popupOpen = true);
+    try {
+      await showOfferPopup(context, offer);
+    } finally {
+      if (mounted) setState(() => _popupOpen = false);
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -19,40 +69,69 @@ class HomeScreen extends StatelessWidget {
     if (s.error != null && s.channels.isEmpty) {
       return SafeArea(child: ErrorView(message: s.error!, onRetry: s.refreshAll));
     }
+    final offer = s.currentOffer;
+    _maybeAutoShowOffer(s, offer);
+    final showBadge = offer != null && !_popupOpen;
+
     return SafeArea(
       bottom: false,
-      child: RefreshIndicator(
-        color: MX.orange,
-        onRefresh: s.refreshAll,
-        child: CustomScrollView(slivers: [
-          SliverToBoxAdapter(child: Padding(padding: const EdgeInsets.only(top: 12), child: _BannerCarousel(banners: s.banners))),
-          SliverToBoxAdapter(child: SectionHeader(title: 'Chaneli za Bure', onSeeAll: () => s.goToTab(1))),
-          SliverPadding(
-            padding: const EdgeInsets.symmetric(horizontal: ChannelGrid.hPad),
-            sliver: SliverGrid(
-              gridDelegate: ChannelGrid.delegate,
-              delegate: SliverChildBuilderDelegate(
-                (ctx, i) => ChannelCard(channel: s.featured[i], onTap: () => openChannel(ctx, s.featured[i])),
-                // Whole rows of 3 only (max 2 rows), so the arrangement is always tidy.
-                childCount: _fullRows(s.featured.length, maxRows: 2),
+      child: Stack(
+        children: [
+          RefreshIndicator(
+            color: MX.orange,
+            onRefresh: s.refreshAll,
+            child: CustomScrollView(slivers: [
+              SliverToBoxAdapter(child: Padding(padding: const EdgeInsets.only(top: 12), child: _BannerCarousel(banners: s.banners))),
+              SliverToBoxAdapter(child: SectionHeader(title: 'Chaneli za Bure', onSeeAll: () => s.goToTab(1))),
+              SliverPadding(
+                padding: const EdgeInsets.symmetric(horizontal: ChannelGrid.hPad),
+                sliver: SliverGrid(
+                  gridDelegate: ChannelGrid.delegate,
+                  delegate: SliverChildBuilderDelegate(
+                    (ctx, i) => ChannelCard(channel: s.featured[i], onTap: () => openChannel(ctx, s.featured[i])),
+                    // Whole rows of 3 only (max 2 rows), so the arrangement is always tidy.
+                    childCount: _fullRows(s.featured.length, maxRows: 2),
+                  ),
+                ),
               ),
+              SliverToBoxAdapter(child: SectionHeader(title: 'Vituo Vyote', onSeeAll: () => s.goToTab(1))),
+              SliverPadding(
+                padding: EdgeInsets.fromLTRB(ChannelGrid.hPad, 0, ChannelGrid.hPad, showBadge ? 92 : 24),
+                sliver: SliverGrid(
+                  gridDelegate: ChannelGrid.delegate,
+                  delegate: SliverChildBuilderDelegate(
+                    (ctx, i) {
+                      final list = s.channels.where((c) => !c.isFeatured).toList();
+                      return ChannelCard(channel: list[i], onTap: () => openChannel(ctx, list[i]));
+                    },
+                    childCount: s.channels.where((c) => !c.isFeatured).length,
+                  ),
+                ),
+              ),
+            ]),
+          ),
+          Positioned(
+            right: 12,
+            bottom: 14,
+            child: AnimatedSwitcher(
+              duration: const Duration(milliseconds: 280),
+              transitionBuilder: (child, anim) => FadeTransition(
+                opacity: anim,
+                child: ScaleTransition(
+                  scale: CurvedAnimation(parent: anim, curve: Curves.easeOutBack),
+                  child: child,
+                ),
+              ),
+              child: showBadge
+                  ? HangingOfferBadge(
+                      key: ValueKey('offer-badge-${offer.id}'),
+                      offer: offer,
+                      onTap: () => _openOffer(offer),
+                    )
+                  : const SizedBox.shrink(),
             ),
           ),
-          SliverToBoxAdapter(child: SectionHeader(title: 'Vituo Vyote', onSeeAll: () => s.goToTab(1))),
-          SliverPadding(
-            padding: const EdgeInsets.fromLTRB(ChannelGrid.hPad, 0, ChannelGrid.hPad, 24),
-            sliver: SliverGrid(
-              gridDelegate: ChannelGrid.delegate,
-              delegate: SliverChildBuilderDelegate(
-                (ctx, i) {
-                  final list = s.channels.where((c) => !c.isFeatured).toList();
-                  return ChannelCard(channel: list[i], onTap: () => openChannel(ctx, list[i]));
-                },
-                childCount: s.channels.where((c) => !c.isFeatured).length,
-              ),
-            ),
-          ),
-        ]),
+        ],
       ),
     );
   }

@@ -46,8 +46,10 @@ class EmbedApiResolver {
     return path.contains('embed.php') || path.contains('player.php') || path.contains('/v2/player');
   }
 
-  static bool isGatewayUrl(String rawUrl) =>
-      isEmbedApiPlayer(rawUrl) || isGatewayPlaybackUrl(rawUrl);
+  static bool isGatewayUrl(String rawUrl) {
+    if (isPublicEmbedService(rawUrl)) return false;
+    return isEmbedApiPlayer(rawUrl) || isGatewayPlaybackUrl(rawUrl);
+  }
 
   static void clearCache(String rawUrl) {
     _cache.remove(parseInlineHeaders(rawUrl).url);

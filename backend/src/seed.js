@@ -64,44 +64,58 @@ function eat(daysFromToday, hhmm) {
   return new Date(d.getTime() + (h * 60 + m - 180) * 60000).toISOString();
 }
 
-function seed() {
+/** Ensures baseline config keys exist without ever deleting or overwriting channels or admin data. */
+function ensureDefaults() {
   const tx = db.transaction(() => {
-    for (const t of ['fixtures', 'banners', 'leagues', 'channels', 'categories']) db.exec(`DELETE FROM ${t}`);
+    const insC = db.prepare('INSERT INTO app_config (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING');
+    for (const [k, v] of Object.entries(appConfig)) insC.run(k, JSON.stringify(v));
+  });
+  tx();
+}
 
-    const insCat = db.prepare('INSERT INTO categories (id, name, sort) VALUES (?, ?, ?)');
+function seed({ reset = false } = {}) {
+  const tx = db.transaction(() => {
+    if (reset) {
+      for (const t of ['fixtures', 'banners', 'leagues', 'channels', 'categories']) db.exec(`DELETE FROM ${t}`);
+    }
+
+    const insCat = db.prepare('INSERT OR IGNORE INTO categories (id, name, sort) VALUES (?, ?, ?)');
     categories.forEach((c) => insCat.run(...c));
 
-    const insCh = db.prepare(`INSERT INTO channels (slug, name, category_id, is_featured, is_free, stream_url, sort)
+    const insCh = db.prepare(`INSERT OR IGNORE INTO channels (slug, name, category_id, is_featured, is_free, stream_url, sort)
                               VALUES (?, ?, ?, ?, ?, ?, ?)`);
     const ids = {};
     channels.forEach(([slug, name, cat, f, free], i) => {
-      ids[slug] = insCh.run(slug, name, cat, f, free, STREAM_URL, i).lastInsertRowid;
+      const info = insCh.run(slug, name, cat, f, free, STREAM_URL, i);
+      ids[slug] = info.changes ? info.lastInsertRowid : db.prepare('SELECT id FROM channels WHERE slug = ?').get(slug)?.id;
     });
 
-    const insBanner = db.prepare(`INSERT INTO banners (title, subtitle, image_url, channel_id, sort) VALUES (?, ?, ?, ?, ?)`);
-    insBanner.run('MixMax', 'Tazama Televisheni Live\nWakati Wowote, Wapi Wowote', null, ids['itv'], 1);
-    insBanner.run('Mpira Live', 'Ligi kubwa duniani\nkwenye simu yako', null, ids['bein-sports'], 2);
-    insBanner.run('Habari', 'Habari za dunia\nmuda wote', null, ids['bbc-news'], 3);
-    insBanner.run('Burudani', 'Tamthilia na muziki\nbila kikomo', null, ids['wasafi-tv'], 4);
+    if (reset || db.prepare('SELECT COUNT(*) n FROM banners').get().n === 0) {
+      const insBanner = db.prepare(`INSERT INTO banners (title, subtitle, image_url, channel_id, sort) VALUES (?, ?, ?, ?, ?)`);
+      insBanner.run('MixMax', 'Tazama Televisheni Live\nWakati Wowote, Wapi Wowote', null, ids['itv'], 1);
+      insBanner.run('Mpira Live', 'Ligi kubwa duniani\nkwenye simu yako', null, ids['bein-sports'], 2);
+      insBanner.run('Habari', 'Habari za dunia\nmuda wote', null, ids['bbc-news'], 3);
+      insBanner.run('Burudani', 'Tamthilia na muziki\nbila kikomo', null, ids['wasafi-tv'], 4);
+    }
 
-    const insL = db.prepare('INSERT INTO leagues (id, name, country, sort) VALUES (?, ?, ?, ?)');
+    const insL = db.prepare('INSERT OR IGNORE INTO leagues (id, name, country, sort) VALUES (?, ?, ?, ?)');
     leagues.forEach((l) => insL.run(...l));
 
     const insF = db.prepare(`INSERT INTO fixtures (league_id, home_team, home_short, away_team, away_short, kickoff_at,
                              channel_id, status, home_score, away_score, minute, source) VALUES (?,?,?,?,?,?,?,?,?,?,?,'demo')`);
     // Demo fixtures are only for running without the live sports feed (SPORTS_SYNC=off).
-    if (!config.sports.enabled) {
-    const bein = ids['bein-sports'];
-    const live = new Date(Date.now() - 35 * 60000).toISOString();
-    insF.run('epl', 'Arsenal', 'ARS', 'Chelsea', 'CHE', eat(0, '16:30'), bein, 'scheduled', null, null, null);
-    insF.run('epl', 'Man City', 'MCI', 'Man United', 'MUN', eat(0, '19:00'), bein, 'scheduled', null, null, null);
-    insF.run('ucl', 'Real Madrid', 'RMA', 'Manchester City', 'MCI', live, bein, 'live', 1, 0, "34'");
-    insF.run('laliga', 'Barcelona', 'BAR', 'Atletico Madrid', 'ATM', eat(0, '23:00'), ids['sports-1'], 'scheduled', null, null, null);
-    insF.run('seriea', 'Inter Milan', 'INT', 'Juventus', 'JUV', eat(1, '19:45'), ids['sports-1'], 'scheduled', null, null, null);
-    insF.run('bundesliga', 'Bayern Munich', 'BAY', 'RB Leipzig', 'RBL', eat(1, '21:30'), ids['sports-1'], 'scheduled', null, null, null);
-    insF.run('epl', 'Liverpool', 'LIV', 'Tottenham', 'TOT', eat(2, '18:00'), bein, 'scheduled', null, null, null);
-    insF.run('ucl', 'Bayern Munich', 'BAY', 'PSG', 'PSG', eat(3, '23:00'), bein, 'scheduled', null, null, null);
-    insF.run('laliga', 'Sevilla', 'SEV', 'Valencia', 'VAL', eat(4, '22:00'), ids['sports-1'], 'scheduled', null, null, null);
+    if (!config.sports.enabled && (reset || db.prepare('SELECT COUNT(*) n FROM fixtures').get().n === 0)) {
+      const bein = ids['bein-sports'];
+      const live = new Date(Date.now() - 35 * 60000).toISOString();
+      insF.run('epl', 'Arsenal', 'ARS', 'Chelsea', 'CHE', eat(0, '16:30'), bein, 'scheduled', null, null, null);
+      insF.run('epl', 'Man City', 'MCI', 'Man United', 'MUN', eat(0, '19:00'), bein, 'scheduled', null, null, null);
+      insF.run('ucl', 'Real Madrid', 'RMA', 'Manchester City', 'MCI', live, bein, 'live', 1, 0, "34'");
+      insF.run('laliga', 'Barcelona', 'BAR', 'Atletico Madrid', 'ATM', eat(0, '23:00'), ids['sports-1'], 'scheduled', null, null, null);
+      insF.run('seriea', 'Inter Milan', 'INT', 'Juventus', 'JUV', eat(1, '19:45'), ids['sports-1'], 'scheduled', null, null, null);
+      insF.run('bundesliga', 'Bayern Munich', 'BAY', 'RB Leipzig', 'RBL', eat(1, '21:30'), ids['sports-1'], 'scheduled', null, null, null);
+      insF.run('epl', 'Liverpool', 'LIV', 'Tottenham', 'TOT', eat(2, '18:00'), bein, 'scheduled', null, null, null);
+      insF.run('ucl', 'Bayern Munich', 'BAY', 'PSG', 'PSG', eat(3, '23:00'), bein, 'scheduled', null, null, null);
+      insF.run('laliga', 'Sevilla', 'SEV', 'Valencia', 'VAL', eat(4, '22:00'), ids['sports-1'], 'scheduled', null, null, null);
     }
 
     const insP = db.prepare(`INSERT INTO plans (id, name, price, duration_days, is_popular, sort) VALUES (?,?,?,?,?,?)
@@ -116,5 +130,5 @@ function seed() {
   console.log('[seed] done');
 }
 
-if (require.main === module) seed();
-module.exports = { seed };
+if (require.main === module) seed({ reset: process.argv.includes('--reset') });
+module.exports = { seed, ensureDefaults };

@@ -2,552 +2,844 @@ import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
-import 'package:webview_flutter/webview_flutter.dart';
-import 'package:webview_flutter_android/webview_flutter_android.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 
+import '../models/models.dart';
 import '../player/playback_http_headers.dart';
 
-/// In-app WebView playback engine supporting three modes:
-/// 1. YouTube (`youTubeId != null`): embeds YouTube directly on `https://www.youtube.com`
-///    with Hybrid Composition, Chrome Mobile UA, third-party cookies, and IFrame API bridge.
-/// 2. Gateway / HTML embed (`isEmbedPage == true`): loads `.php` / `.html` / `/embed/`
-///    pages directly with proper filtered headers and injects video-control hooks.
-/// 3. Direct stream (`isHls` / `isDash` / file): runs Shaka Player + mux.js (with ClearKey
-///    DRM support and HTML5 `<video>` fallback).
+typedef StreamStateCallback = void Function({
+  bool? playing,
+  bool? buffering,
+  double? position,
+  double? duration,
+});
+
+/// Shared controller for both Android native ExoPlayer (`NativeStreamPlayer`)
+/// and InAppWebView (`WebStreamPlayer`), matching JamboPlus.
 class WebStreamController {
-  WebStreamController({
-    required this.url,
-    required this.isHls,
-    required this.isDash,
+  static const _native = MethodChannel('mixmax/native_player');
+
+  InAppWebViewController? _web;
+  bool useNative = false;
+
+  Future<int?> openNative({
+    required String url,
     required Map<String, String> headers,
-    required this.onChanged,
-    required this.onStarted,
-    required this.onError,
-    this.bufferSeconds = 20,
-    this.rebufferSeconds = 1,
-    this.youTubeId,
-    this.isEmbedPage = false,
-    this.clearKeys = const {},
-  }) : headers = {for (final e in headers.entries) e.key: e.value} {
-    _init();
-  }
-
-  final String url;
-  final bool isHls, isDash;
-  final Map<String, String> headers;
-  final int bufferSeconds, rebufferSeconds;
-  /// Set for YouTube links: hosts YouTube's embedded iframe player.
-  final String? youTubeId;
-  /// True for remote HTML / PHP / embed pages (not direct media manifests).
-  final bool isEmbedPage;
-  /// Optional hex `kid -> key` pairs for ClearKey DRM in Shaka Player.
-  final Map<String, String> clearKeys;
-  final VoidCallback onChanged;
-  final VoidCallback onStarted;
-  final void Function(String reason) onError;
-
-  late final WebViewController web;
-  bool playing = false;
-  bool buffering = false;
-  Duration position = Duration.zero;
-  Duration duration = Duration.zero;
-  /// Video width / height once known (else null).
-  double? aspect;
-  /// Picture qualities in the stream (adaptive streams only): id, width, height, bitrate.
-  List<({int id, int w, int h, int b})> tracks = const [];
-  bool _started = false;
-  bool _closed = false;
-
-  /// Headers a browser won't let XHR/fetch set; handled via page address / User-Agent instead.
-  static const _forbidden = {
-    'referer', 'origin', 'user-agent', 'host', 'connection', 'cookie', 'content-length', 'accept-encoding',
-    'accept-charset', 'keep-alive', 'te', 'trailer', 'transfer-encoding', 'upgrade', 'via', 'date',
-  };
-
-  static const _ytOrigin = 'https://www.youtube.com';
-
-  String? _header(String name) => headerIgnoreCase(headers, name);
-
-  static bool _isWeb(String? u) {
-    final p = Uri.tryParse(u ?? '');
-    return p != null && (p.scheme == 'http' || p.scheme == 'https') && p.host.isNotEmpty;
-  }
-
-  /// Where the Shaka page lives: explicit Referer, else Origin, else the stream's own site.
-  String get _pageAddress {
-    final ref = _header('referer');
-    if (_isWeb(ref)) return ref!;
-    final origin = _header('origin');
-    if (_isWeb(origin)) return '${origin!.replaceAll(RegExp(r'/+$'), '')}/';
-    final u = Uri.tryParse(url);
-    if (u != null && u.hasScheme && u.host.isNotEmpty) {
-      return '${u.scheme}://${u.authority}/';
-    }
-    return 'https://localhost/';
-  }
-
-  /// Whether the Shaka page should send Referer to stream hosts.
-  bool get _hasExplicitReferer => _isWeb(_header('referer')) || _isWeb(_header('origin'));
-
-  Future<void> _init() async {
-    web = WebViewController()
-      ..setJavaScriptMode(JavaScriptMode.unrestricted)
-      ..setBackgroundColor(Colors.black)
-      ..addJavaScriptChannel('MX', onMessageReceived: (m) => _onMessage(m.message))
-      ..setNavigationDelegate(
-        NavigationDelegate(
-          onPageFinished: (_) {
-            if (_closed) return;
-            if (isEmbedPage) {
-              _injectEmbedHelpers();
-            }
-          },
-          onWebResourceError: (err) {
-            if (_closed) return;
-            if (err.isForMainFrame == true && (isEmbedPage || youTubeId != null)) {
-              onError('webview ${err.errorCode}: ${err.description}');
-            }
-          },
-          onHttpError: (err) {
-            if (_closed) return;
-            final code = err.response?.statusCode ?? 0;
-            if (isEmbedPage && code >= 400) {
-              onError('http $code');
-            }
-          },
-        ),
-      );
-
-    // Always use a real Chrome Mobile User-Agent for YouTube so YouTube never serves
-    // a broken/blank fallback page. For other streams use merged UA (defaults to Chrome).
-    final rawUa = _header('user-agent');
-    final ua = (youTubeId != null || isLegacyDefaultUserAgent(rawUa))
-        ? playbackChromeUserAgent
-        : rawUa!;
-    await web.setUserAgent(ua);
-
-    final platform = web.platform;
-    if (platform is AndroidWebViewController) {
-      await platform.setMediaPlaybackRequiresUserGesture(false); // autoplay with sound
-      await platform.setMixedContentMode(MixedContentMode.alwaysAllow); // https page, http stream
-      // Third-party cookies are required by YouTube embeds and many authenticated gateways.
-      final cookiePlatform = WebViewCookieManager().platform;
-      if (cookiePlatform is AndroidWebViewCookieManager) {
-        await cookiePlatform.setAcceptThirdPartyCookies(platform, true);
-      }
-      if (kDebugMode) {
-        await AndroidWebViewController.enableDebugging(true);
-      }
-    }
-
-    if (_closed) return;
-
-    if (youTubeId != null) {
-      // Load on https://www.youtube.com so YouTube embed has a trusted first-party origin
-      // and never fails with Error 152/153 or blank frames.
-      await web.loadHtmlString(_ytHtml(), baseUrl: _ytOrigin);
-      return;
-    }
-
-    if (isEmbedPage) {
-      await web.loadRequest(Uri.parse(url), headers: webViewLoadHeaders(headers));
-      return;
-    }
-
-    await web.loadHtmlString(_html(), baseUrl: _pageAddress);
-  }
-
-  Future<void> _injectEmbedHelpers() async {
-    await _js(_embedHelperScript);
-    if (!_started && !_closed) {
-      _started = true;
-      playing = true;
-      buffering = false;
-      onStarted();
-      onChanged();
-    }
-  }
-
-  String _html() {
-    final cfg = jsonEncode({
+    required String format,
+    required String drm,
+    required String clearKey,
+    required String licenseUrl,
+    String quality = 'Auto',
+    String language = 'sw',
+    int minBufferMs = 45000,
+    int maxBufferMs = 90000,
+    int bufferForPlaybackMs = 500,
+    int bufferForPlaybackAfterRebufferMs = 1500,
+  }) async {
+    return _native.invokeMethod<int>('open', {
       'url': url,
-      'kind': (isHls || isDash) ? 'adaptive' : 'file',
-      'mime': isDash ? 'application/dash+xml' : (isHls ? 'application/x-mpegurl' : null),
-      'headers': {
-        for (final e in headers.entries)
-          if (!_forbidden.contains(e.key.toLowerCase()) && !e.key.toLowerCase().startsWith('sec-'))
-            e.key: e.value,
-      },
-      'clearKeys': clearKeys,
-      'goal': bufferSeconds,
-      'rebuffer': rebufferSeconds,
-    }).replaceAll('</', r'<\/');
-    final referrerPolicy = _hasExplicitReferer ? 'unsafe-url' : 'no-referrer';
-    return _page
-        .replaceFirst('__REFERRER__', referrerPolicy)
-        .replaceFirst('__CFG__', cfg);
+      'headers': headers,
+      'format': format,
+      'drm': drm,
+      'clearKey': clearKey,
+      'licenseUrl': licenseUrl,
+      'quality': quality,
+      'language': language,
+      'minBufferMs': minBufferMs,
+      'maxBufferMs': maxBufferMs,
+      'bufferForPlaybackMs': bufferForPlaybackMs,
+      'bufferForPlaybackAfterRebufferMs': bufferForPlaybackAfterRebufferMs,
+    });
   }
 
-  String _ytHtml() {
-    final id = Uri.encodeComponent(youTubeId!);
-    final cfg = jsonEncode({'id': youTubeId, 'origin': _ytOrigin}).replaceAll('</', r'<\/');
-    return _ytPage
-        .replaceFirst('__YT_ID__', id)
-        .replaceFirst('__CFG__', cfg);
-  }
-
-  void _onMessage(String raw) {
-    if (_closed) return;
-    Map<String, dynamic> m;
+  Future<void> disposeNative(int textureId) async {
     try {
-      m = jsonDecode(raw) as Map<String, dynamic>;
+      await _native.invokeMethod<void>('dispose', {'textureId': textureId});
+    } catch (_) {}
+  }
+
+  Future<void> play() {
+    if (useNative) return _nativeCall('play');
+    return _run('window.mixmaxPlayer&&window.mixmaxPlayer.play&&window.mixmaxPlayer.play()');
+  }
+
+  Future<void> pause() {
+    if (useNative) return _nativeCall('pause');
+    return _run('window.mixmaxPlayer&&window.mixmaxPlayer.pause&&window.mixmaxPlayer.pause()');
+  }
+
+  Future<void> seek(double seconds) {
+    final safe = seconds.isFinite && seconds >= 0 ? seconds : 0.0;
+    if (useNative) {
+      return _nativeCall('seek', {'seconds': safe});
+    }
+    return _run('window.mixmaxPlayer&&window.mixmaxPlayer.seek&&window.mixmaxPlayer.seek($safe)');
+  }
+
+  Future<void> setQuality(String quality) {
+    if (useNative) return _nativeCall('setQuality', {'quality': quality});
+    return _run(
+      'window.mixmaxPlayer&&window.mixmaxPlayer.setQuality&&window.mixmaxPlayer.setQuality(${jsonEncode(quality)})',
+    );
+  }
+
+  Future<void> setFit(String mode) {
+    final fit = switch (mode) {
+      'cover' || 'tanua' => 'cover',
+      'fill' => 'fill',
+      _ => 'contain',
+    };
+    return _run('window.mixmaxSetFit&&window.mixmaxSetFit(${jsonEncode(fit)})');
+  }
+
+  Future<void> setMuted(bool muted) {
+    if (useNative) return _nativeCall('setMuted', {'muted': muted});
+    return _run('window.mixmaxPlayer&&window.mixmaxPlayer.setMuted&&window.mixmaxPlayer.setMuted($muted)');
+  }
+
+  Future<void> setPlaybackRate(double rate) {
+    if (useNative) return _nativeCall('setSpeed', {'rate': rate});
+    return _run('window.mixmaxPlayer&&window.mixmaxPlayer.setPlaybackRate&&window.mixmaxPlayer.setPlaybackRate($rate)');
+  }
+
+  Future<void> setLanguage(String language) {
+    if (useNative) return _nativeCall('setLanguage', {'language': language});
+    return _run(
+      'window.mixmaxPlayer&&window.mixmaxPlayer.setLanguage&&window.mixmaxPlayer.setLanguage(${jsonEncode(language)})',
+    );
+  }
+
+  void detachWeb() {
+    _web = null;
+  }
+
+  Future<void> _nativeCall(String method, [Map<String, Object?>? args]) async {
+    try {
+      await _native.invokeMethod<void>(method, args);
+    } catch (_) {}
+  }
+
+  Future<void> _run(String source) async {
+    try {
+      await _web?.evaluateJavascript(source: source);
     } catch (_) {
-      return;
+      // View may be closing or reloading; next state event reconciles UI.
     }
-    switch (m['e']) {
-      case 'playing':
-        playing = true;
-        buffering = false;
-        if (!_started) {
-          _started = true;
-          onStarted();
-        }
-      case 'ready':
-        // Iframe loaded and player is visible; clear loading spinner so the picture shows immediately.
-        buffering = false;
-        if (!_started) {
-          _started = true;
-          onStarted();
-        }
-      case 'pause':
-      case 'ended':
-        playing = false;
-      case 'waiting':
-        buffering = true;
-      case 'canplay':
-        buffering = false;
-      case 'size':
-        final w = (m['w'] as num?) ?? 0, h = (m['h'] as num?) ?? 0;
-        if (w > 0 && h > 0) aspect = w / h;
-      case 'time':
-        position = Duration(milliseconds: (((m['t'] as num?) ?? 0) * 1000).round());
-        duration = Duration(milliseconds: (((m['d'] as num?) ?? 0) * 1000).round());
-      case 'tracks':
-        tracks = [
-          for (final t in (m['list'] as List? ?? const []))
-            if (t is Map)
-              (
-                id: (t['id'] as num?)?.toInt() ?? -1,
-                w: (t['w'] as num?)?.toInt() ?? 0,
-                h: (t['h'] as num?)?.toInt() ?? 0,
-                b: (t['b'] as num?)?.toInt() ?? 0,
-              ),
-        ];
-      case 'error':
-        onError('${m['msg'] ?? 'error'}');
-        return;
-    }
-    onChanged();
-  }
-
-  Future<void> play() => _js('mxPlay()');
-  Future<void> pause() => _js('mxPause()');
-  Future<void> seekTo(Duration d) => _js('mxSeek(${d.inMilliseconds / 1000})');
-  /// A track id from [tracks], or null for automatic.
-  Future<void> setQuality(int? id) => _js('mxQuality(${id ?? -1})');
-
-  Future<void> _js(String code) async {
-    if (_closed) return;
-    try {
-      await web.runJavaScript(code);
-    } catch (_) {/* page not ready yet */}
-  }
-
-  void close() {
-    if (_closed) return;
-    _js('mxStop()');
-    _closed = true;
   }
 }
 
-/// Renders [WebStreamController] using Android Hybrid Composition so hardware-composited
-/// video surfaces (YouTube iframes, MSE Shaka video, DRM) never render as a blank black screen.
-class WebStreamView extends StatelessWidget {
-  const WebStreamView({
+/// Plays YouTube embeds, HTML/PHP gateways, and direct HLS/DASH/MP4 streams
+/// inside `flutter_inappwebview` identically to JamboPlus:
+/// - YouTube → `InAppWebViewInitialData` on `https://www.youtube.com` (baseUrl + historyUrl)
+///   with Hybrid Composition, hardware acceleration, DOM storage, third-party cookies,
+///   and Chrome Mobile User-Agent so video NEVER renders blank.
+/// - Direct media (`.m3u8` / `.mpd` / `.mp4` ...) → Shaka Player 4.16.12 + mux.js
+///   with ClearKey support and HTML5 `<video>` fallback.
+/// - HTML/PHP/embed pages → loaded directly via `URLRequest` with filtered headers.
+class WebStreamPlayer extends StatefulWidget {
+  final StreamInfo stream;
+  final Map<String, String> headers;
+  final String fitMode;
+  final String initialQuality;
+  final bool forceWebEmbed;
+  final WebStreamController controller;
+  final StreamStateCallback onState;
+  final ValueChanged<List<String>> onQualities;
+  final ValueChanged<String> onQualityChanged;
+  final ValueChanged<double> onAspectRatio;
+  final ValueChanged<String> onError;
+  final ValueChanged<bool>? onFullscreenChanged;
+
+  const WebStreamPlayer({
     super.key,
+    required this.stream,
+    required this.headers,
     required this.controller,
-    this.interactive = false,
+    required this.onState,
+    required this.onQualities,
+    required this.onQualityChanged,
+    required this.onAspectRatio,
+    required this.onError,
+    this.fitMode = 'contain',
+    this.initialQuality = 'Auto',
+    this.forceWebEmbed = false,
+    this.onFullscreenChanged,
   });
 
-  final WebStreamController controller;
-  final bool interactive;
+  @override
+  State<WebStreamPlayer> createState() => _WebStreamPlayerState();
+}
+
+const _youtubeAppOrigin = 'https://com.mixmax';
+
+String _youtubeEmbedHtml(String videoId) {
+  final encodedId = Uri.encodeComponent(videoId);
+  final encodedOrigin = Uri.encodeComponent(_youtubeAppOrigin);
+  return '''<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="referrer" content="strict-origin-when-cross-origin">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <style>
+    * { margin:0; padding:0; box-sizing:border-box; }
+    html, body { width:100%; height:100%; background:#000; overflow:hidden; }
+    iframe { width:100%; height:100%; border:none; display:block; }
+  </style>
+</head>
+<body>
+  <iframe
+    id="ytplayer"
+    type="text/html"
+    width="100%"
+    height="100%"
+    src="https://www.youtube.com/embed/$encodedId?autoplay=1&playsinline=1&controls=1&rel=0&modestbranding=1&enablejsapi=1&origin=$encodedOrigin"
+    referrerpolicy="strict-origin-when-cross-origin"
+    frameborder="0"
+    allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen">
+  </iframe>
+</body>
+</html>''';
+}
+
+String _resolveUniversalEmbedUrl(String raw) {
+  final trimmed = raw.trim();
+  if (trimmed.isEmpty) return trimmed;
+  final ytId = extractYouTubeVideoId(trimmed);
+  if (ytId != null && ytId.isNotEmpty) {
+    return 'https://www.youtube.com/embed/$ytId?autoplay=1&playsinline=1&controls=1&rel=0';
+  }
+  return trimmed;
+}
+
+class _WebStreamPlayerState extends State<WebStreamPlayer> {
+  bool get _isMediaStream =>
+      !widget.forceWebEmbed &&
+      !widget.stream.isYouTube &&
+      (widget.stream.isDirectMedia || _looksLikeMediaUrl(widget.stream.url));
+
+  Widget? _cachedView;
+  String? _cachedKey;
+
+  late StreamStateCallback _onState = widget.onState;
+  late ValueChanged<List<String>> _onQualities = widget.onQualities;
+  late ValueChanged<String> _onQualityChanged = widget.onQualityChanged;
+  late ValueChanged<double> _onAspectRatio = widget.onAspectRatio;
+  late ValueChanged<String> _onError = widget.onError;
+  late ValueChanged<bool>? _onFullscreenChanged = widget.onFullscreenChanged;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.controller.useNative = false;
+  }
+
+  @override
+  void didUpdateWidget(covariant WebStreamPlayer oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _onState = widget.onState;
+    _onQualities = widget.onQualities;
+    _onQualityChanged = widget.onQualityChanged;
+    _onAspectRatio = widget.onAspectRatio;
+    _onError = widget.onError;
+    _onFullscreenChanged = widget.onFullscreenChanged;
+    if (oldWidget.fitMode != widget.fitMode && _isMediaStream) {
+      widget.controller.setFit(widget.fitMode);
+    }
+    if (oldWidget.stream.url.trim() != widget.stream.url.trim() ||
+        oldWidget.forceWebEmbed != widget.forceWebEmbed) {
+      _cachedView = null;
+      _cachedKey = null;
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.controller.detachWeb();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
-    PlatformWebViewWidgetCreationParams params = PlatformWebViewWidgetCreationParams(
-      controller: controller.web.platform,
-    );
-    if (controller.web.platform is AndroidWebViewController) {
-      params = AndroidWebViewWidgetCreationParams.fromPlatformWebViewWidgetCreationParams(
-        params,
-        displayWithHybridComposition: true,
+    final url = widget.stream.url.trim();
+    if (url.isEmpty) {
+      return const _PlayerMessage(
+        icon: Icons.link_off_rounded,
+        message: 'Kituo hiki hakina URL ya video.',
       );
     }
-    final view = WebViewWidget.fromPlatformCreationParams(params: params);
-    return interactive ? view : IgnorePointer(child: view);
+
+    if (!kIsWeb && defaultTargetPlatform == TargetPlatform.linux) {
+      return const _PlayerMessage(
+        icon: Icons.desktop_windows_rounded,
+        message: 'Video player inafanya kazi kwenye Android, iOS na Chrome.',
+      );
+    }
+
+    final cacheKey = '$url|${widget.forceWebEmbed}';
+    if (_cachedView != null && _cachedKey == cacheKey) {
+      return _cachedView!;
+    }
+    _cachedKey = cacheKey;
+    _cachedView = RepaintBoundary(child: _buildWebView(url));
+    return _cachedView!;
   }
-}
 
-const _page = r'''<!DOCTYPE html>
-<html><head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
-<meta name="referrer" content="__REFERRER__">
-<style>html,body{margin:0;width:100%;height:100%;background:#000;overflow:hidden}video{position:fixed;inset:0;width:100%;height:100%;object-fit:fill;background:#000}</style>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/mux.js/6.0.1/mux.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/shaka-player@4.16.12/dist/shaka-player.compiled.js"></script>
-</head><body>
-<video id="v" autoplay playsinline webkit-playsinline></video>
-<script>
-const CFG = __CFG__;
-const v = document.getElementById('v');
-let P = null, last = 0, started = false;
-function send(o){ try { MX.postMessage(JSON.stringify(o)); } catch (e) {} }
-['playing','pause','waiting','canplay','ended'].forEach(n => v.addEventListener(n, () => {
-  if (n === 'playing') started = true;
-  send({e:n});
-}));
-v.addEventListener('timeupdate', () => {
-  const now = Date.now();
-  if (now - last > 500) { last = now; send({e:'time', t:v.currentTime, d:isFinite(v.duration) ? v.duration : 0}); }
-});
-v.addEventListener('loadedmetadata', () => send({e:'size', w:v.videoWidth, h:v.videoHeight}));
-v.addEventListener('error', () => send({e:'error', msg:'video ' + (v.error && v.error.code)}));
-function kick(){
-  const p = v.play();
-  if (p) p.catch(() => { v.muted = true; v.play().then(() => { setTimeout(() => { try { v.muted = false; } catch (_) {} }, 900); }).catch(() => {}); });
-}
-async function loadNative(){
-  v.removeAttribute('src');
-  v.src = CFG.url;
-  v.load();
-  kick();
-}
-async function start(){
-  try {
-    if (CFG.kind === 'file' || !window.shaka) {
-      if (CFG.kind !== 'file' && !window.shaka) throw new Error('player script not loaded');
-      await loadNative();
-    } else {
-      shaka.polyfill.installAll();
-      if (!shaka.Player.isBrowserSupported()) throw new Error('browser not supported');
-      P = new shaka.Player();
-      await P.attach(v);
-      const shakaCfg = {
-        streaming: {
-          bufferingGoal: CFG.goal,
-          rebufferingGoal: CFG.rebuffer,
-          bufferBehind: 20,
-          lowLatencyMode: false,
-          stallEnabled: true,
-          stallThreshold: 0.3,
-          gapDetectionThreshold: 0.5,
-          retryParameters: { maxAttempts: 6, baseDelay: 300, backoffFactor: 1.3, timeout: 15000 }
-        },
-        manifest: { retryParameters: { maxAttempts: 6, baseDelay: 400, backoffFactor: 1.4, timeout: 15000 } },
-      };
-      if (CFG.clearKeys && Object.keys(CFG.clearKeys).length > 0) {
-        shakaCfg.drm = { clearKeys: CFG.clearKeys };
-      }
-      P.configure(shakaCfg);
-      P.getNetworkingEngine().registerRequestFilter((type, req) => {
-        for (const k in CFG.headers) {
-          try { req.headers[k] = CFG.headers[k]; } catch (_) {}
-        }
-        if (type === shaka.net.NetworkingEngine.RequestType.MANIFEST && !req.headers['Accept']) {
-          req.headers['Accept'] = 'application/dash+xml,application/vnd.apple.mpegurl,*/*';
-        }
-      });
-      P.addEventListener('error', ev => {
-        const d = ev && ev.detail ? ev.detail : ev;
-        if (!started && CFG.kind === 'file') { loadNative().catch(() => {}); return; }
-        if (!d || d.severity === 2) send({e:'error', msg:'shaka ' + (d && d.code)});
-      });
-      await P.load(CFG.url, null, CFG.mime || undefined);
-      sendTracks();
-      P.addEventListener('trackschanged', sendTracks);
-      kick();
-    }
-  } catch (err) {
-    if (CFG.kind !== 'adaptive') {
-      try { if (P) { await P.destroy(); P = null; } await loadNative(); return; } catch (_) {}
-    }
-    send({e:'error', msg:String((err && (err.code || err.message)) || err)});
-  }
-}
-function sendTracks(){
-  if (!P) return;
-  send({e:'tracks', list: P.getVariantTracks().filter(t => t.videoId != null || t.height)
-    .map(t => ({id:t.id, w:t.width || 0, h:t.height || 0, b:t.videoBandwidth || t.bandwidth || 0}))});
-}
-function mxQuality(id){
-  if (!P) return;
-  if (id < 0) { P.configure({abr:{enabled:true}}); return; }
-  const t = P.getVariantTracks().find(x => x.id === id);
-  if (!t) return;
-  P.configure({abr:{enabled:false}});
-  P.selectVariantTrack(t, false);
-}
-function mxPlay(){ v.muted = false; kick(); }
-function mxPause(){ v.pause(); }
-function mxSeek(s){ v.currentTime = s; }
-function mxStop(){ try { v.pause(); if (P) P.destroy(); v.removeAttribute('src'); v.load(); } catch (e) {} }
-start();
-</script>
-</body></html>''';
+  Widget _buildWebView(String url) {
+    final resolvedUrl = _resolveUniversalEmbedUrl(url);
+    final headers = widget.headers.isNotEmpty
+        ? widget.headers
+        : mergePlaybackHeaders(resolvedUrl);
+    final rawUa = headerIgnoreCase(headers, 'user-agent');
+    final userAgent = (rawUa == null || isLegacyDefaultUserAgent(rawUa))
+        ? playbackChromeUserAgent
+        : rawUa;
 
-/// YouTube's embedded player loaded on https://www.youtube.com so origin/referrer match
-/// YouTube's embed requirements. Renders the iframe immediately for instant startup and
-/// binds YT.Player + postMessage commands so MixMax controls work smoothly.
-const _ytPage = r'''<!DOCTYPE html>
-<html><head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
-<meta name="referrer" content="strict-origin-when-cross-origin">
-<style>
-*{margin:0;padding:0;box-sizing:border-box}
-html,body{width:100%;height:100%;background:#000;overflow:hidden}
-iframe{position:fixed;inset:0;width:100%;height:100%;border:0;display:block;background:#000}
-</style>
-</head><body>
-<iframe
-  id="ytplayer"
-  type="text/html"
-  width="100%"
-  height="100%"
-  src="https://www.youtube.com/embed/__YT_ID__?autoplay=1&playsinline=1&controls=0&rel=0&modestbranding=1&iv_load_policy=3&fs=0&disablekb=1&enablejsapi=1&origin=https%3A%2F%2Fwww.youtube.com"
-  frameborder="0"
-  referrerpolicy="strict-origin-when-cross-origin"
-  allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share; fullscreen"
-  allowfullscreen>
-</iframe>
-<script>
-const CFG = __CFG__;
-const frame = document.getElementById('ytplayer');
-let P = null, started = false, errored = false, timeTimer = null;
-function send(o){ try { MX.postMessage(JSON.stringify(o)); } catch (e) {} }
-const errs = {2:'bad video id', 5:'html5 error', 100:'video not found', 101:'embedding not allowed', 150:'embedding not allowed', 152:'embed config', 153:'embed referrer'};
+    final settings = InAppWebViewSettings(
+      javaScriptEnabled: true,
+      mediaPlaybackRequiresUserGesture: false,
+      allowsInlineMediaPlayback: true,
+      transparentBackground: false,
+      disableContextMenu: true,
+      supportZoom: false,
+      useHybridComposition: true,
+      allowsBackForwardNavigationGestures: false,
+      iframeAllow:
+          'accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen',
+      iframeAllowFullscreen: true,
+      allowsLinkPreview: false,
+      isInspectable: kDebugMode,
+      mixedContentMode: MixedContentMode.MIXED_CONTENT_ALWAYS_ALLOW,
+      allowContentAccess: true,
+      allowFileAccess: true,
+      domStorageEnabled: true,
+      databaseEnabled: true,
+      thirdPartyCookiesEnabled: true,
+      hardwareAcceleration: true,
+      preferredContentMode: UserPreferredContentMode.MOBILE,
+      cacheEnabled: true,
+      userAgent: userAgent,
+      useShouldInterceptRequest: false,
+    );
 
-function ytCmd(func, args){
-  try {
-    frame.contentWindow.postMessage(JSON.stringify({event:'command', func:func, args:args || []}), '*');
-  } catch (_) {}
-}
+    final ytVideoId = extractYouTubeVideoId(url);
+    final isYouTube = ytVideoId != null;
 
-function nudge(){
-  if (started || errored) return;
-  try {
-    if (P && P.mute) { P.mute(); P.playVideo(); }
-    else { ytCmd('mute'); ytCmd('playVideo'); }
-    setTimeout(() => {
-      try {
-        if (started && P && P.unMute) P.unMute();
-        else if (started) ytCmd('unMute');
-      } catch (_) {}
-    }, 1000);
-  } catch (_) {}
-}
-
-frame.addEventListener('load', () => {
-  send({e:'size', w:16, h:9});
-  setTimeout(() => {
-    if (!started && !errored) {
-      if (P && P.playVideo) { try { P.playVideo(); } catch (_) {} }
-      else { ytCmd('playVideo'); }
-      setTimeout(nudge, 900);
-    }
-  }, 500);
-  // Safety: never keep the app stuck behind a loading spinner if the iframe already rendered.
-  setTimeout(() => {
-    if (!started && !errored) send({e:'ready'});
-  }, 2800);
-});
-
-window.onYouTubeIframeAPIReady = function(){
-  try {
-    P = new YT.Player('ytplayer', {
-      events: {
-        onReady: () => {
-          send({e:'size', w:16, h:9});
-          try { P.playVideo(); } catch (_) {}
-          setTimeout(nudge, 1200);
-        },
-        onStateChange: ev => {
-          const s = ev.data;
-          if (s === 1) { started = true; send({e:'playing'}); }
-          else if (s === 2) send({e:'pause'});
-          else if (s === 0) send({e:'ended'});
-          else if (s === 3) send({e:'waiting'});
-        },
-        onError: ev => {
-          errored = true;
-          send({e:'error', msg:'youtube ' + ev.data + ' ' + (errs[ev.data] || '')});
-        },
+    final webView = InAppWebView(
+      key: ValueKey('${_isMediaStream ? 'media' : isYouTube ? 'youtube' : 'embed'}|$url'),
+      initialUrlRequest: (kIsWeb || (!_isMediaStream && !isYouTube))
+          ? URLRequest(
+              url: WebUri(resolvedUrl),
+              headers: kIsWeb ? null : webViewLoadHeaders(headers, resolvedUrl),
+            )
+          : null,
+      initialData: (!kIsWeb && isYouTube)
+          ? InAppWebViewInitialData(
+              data: _youtubeEmbedHtml(ytVideoId),
+              baseUrl: WebUri('$_youtubeAppOrigin/'),
+              historyUrl: WebUri('$_youtubeAppOrigin/'),
+              mimeType: 'text/html',
+              encoding: 'utf-8',
+            )
+          : (!kIsWeb && _isMediaStream)
+              ? InAppWebViewInitialData(
+                  data: _shakaHtml(widget.stream, headers),
+                  baseUrl: WebUri(_documentBase(url, headers)),
+                  historyUrl: WebUri(_documentBase(url, headers)),
+                  mimeType: 'text/html',
+                  encoding: 'utf-8',
+                )
+              : null,
+      initialSettings: settings,
+      onWebViewCreated: (controller) {
+        widget.controller._web = controller;
+        _bindHandlers(controller);
       },
-    });
-    if (!timeTimer) {
-      timeTimer = setInterval(() => {
-        if (!P || !P.getCurrentTime) return;
-        try { send({e:'time', t:P.getCurrentTime() || 0, d:P.getDuration() || 0}); } catch (_) {}
-      }, 500);
-    }
-  } catch (_) {}
-};
+      onEnterFullscreen: (controller) async {
+        _onFullscreenChanged?.call(true);
+        await SystemChrome.setPreferredOrientations(const [
+          DeviceOrientation.landscapeLeft,
+          DeviceOrientation.landscapeRight,
+        ]);
+        await SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+      },
+      onExitFullscreen: (controller) async {
+        _onFullscreenChanged?.call(false);
+        await SystemChrome.setPreferredOrientations(const [
+          DeviceOrientation.portraitUp,
+        ]);
+        await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+      },
+      onLoadStart: (_, _) {
+        _onState(playing: false, buffering: true);
+      },
+      onLoadStop: (controller, loadedUrl) async {
+        // Matches JamboPlus: immediately mark ready once the document finishes loading
+        // so YouTube and HTML embeds are never stuck behind a spinner or killed by timeout.
+        if (!_isMediaStream) {
+          _onState(playing: true, buffering: false);
+        }
+      },
+      onReceivedError: (_, request, error) {
+        final isMain = request.isForMainFrame ?? true;
+        if (isMain && !_isMediaStream) {
+          _onError(error.description);
+        }
+      },
+      onReceivedHttpError: (_, request, response) {
+        final isMain = request.isForMainFrame ?? true;
+        if (!isMain) return;
+        final code = response.statusCode ?? 0;
+        if (code == 403 && !isYouTube) {
+          _onError('Seva ya stream imezuia ufikiaji (403).');
+          return;
+        }
+        if (_isMediaStream && code >= 400) {
+          _onError('HTTP $code — stream haipatikani.');
+        }
+      },
+      onConsoleMessage: (_, msg) {
+        if (kDebugMode && msg.messageLevel == ConsoleMessageLevel.ERROR) {
+          final text = msg.message;
+          if (text.contains('grecaptcha') || text.contains('requestStorageAccess')) return;
+          debugPrint('WebPlayer: $text');
+        }
+      },
+    );
 
-function mxPlay(){
-  if (P && P.playVideo) { try { P.unMute(); P.playVideo(); } catch (_) {} }
-  else { ytCmd('unMute'); ytCmd('playVideo'); }
-}
-function mxPause(){
-  if (P && P.pauseVideo) { try { P.pauseVideo(); } catch (_) {} }
-  else { ytCmd('pauseVideo'); }
-}
-function mxSeek(s){
-  if (P && P.seekTo) { try { P.seekTo(s, true); } catch (_) {} }
-  else { ytCmd('seekTo', [s, true]); }
-}
-function mxStop(){
-  try { if (timeTimer) clearInterval(timeTimer); if (P && P.stopVideo) P.stopVideo(); frame.src = 'about:blank'; } catch (_) {}
-}
-
-const tag = document.createElement('script');
-tag.src = 'https://www.youtube.com/iframe_api';
-document.head.appendChild(tag);
-</script>
-</body></html>''';
-
-/// Injected into remote HTML / PHP embed pages so embedded `<video>` / `<iframe>` fills
-/// the viewport and responds to MixMax's play/pause/seek controls.
-const _embedHelperScript = r'''(function(){
-  if (window.__mxEmbedReady) return;
-  window.__mxEmbedReady = true;
-  function send(o){ try { MX.postMessage(JSON.stringify(o)); } catch (_) {} }
-  var css = document.createElement('style');
-  css.textContent = 'html,body{margin:0!important;padding:0!important;width:100%!important;height:100%!important;overflow:hidden!important;background:#000!important}' +
-    'video,iframe,.video-js,#player,.player{position:fixed!important;inset:0!important;width:100%!important;height:100%!important;max-width:none!important;max-height:none!important;border:0!important;background:#000!important}' +
-    'video{object-fit:contain!important}';
-  document.documentElement.appendChild(css);
-  function vid(){ return document.querySelector('video'); }
-  window.mxPlay = function(){ var v = vid(); if (v) { try { v.muted = false; v.play(); } catch (_) {} } };
-  window.mxPause = function(){ var v = vid(); if (v) { try { v.pause(); } catch (_) {} } };
-  window.mxSeek = function(s){ var v = vid(); if (v && isFinite(s)) { try { v.currentTime = s; } catch (_) {} } };
-  window.mxStop = function(){ var v = vid(); if (v) { try { v.pause(); } catch (_) {} } };
-  var v = vid();
-  if (v) {
-    ['playing','pause','waiting','canplay','ended'].forEach(function(n){
-      v.addEventListener(n, function(){ send({e:n}); });
-    });
-    v.addEventListener('loadedmetadata', function(){ send({e:'size', w:v.videoWidth, h:v.videoHeight}); });
-    try { v.muted = false; var p = v.play(); if (p && p.catch) p.catch(function(){ v.muted = true; v.play().catch(function(){}); }); } catch (_) {}
+    return ColoredBox(color: Colors.black, child: webView);
   }
-})();''';
+
+  void _bindHandlers(InAppWebViewController controller) {
+    controller.addJavaScriptHandler(
+      handlerName: 'playerState',
+      callback: (args) {
+        if (args.isEmpty || args.first is! Map) return null;
+        final data = Map<String, dynamic>.from(args.first as Map);
+        final isPlaying = data['playing'] as bool? ?? false;
+        final isBuffering = isPlaying ? false : (data['buffering'] as bool? ?? false);
+        _onState(
+          playing: isPlaying,
+          buffering: isBuffering,
+          position: (data['position'] as num?)?.toDouble(),
+          duration: (data['duration'] as num?)?.toDouble(),
+        );
+        return null;
+      },
+    );
+    controller.addJavaScriptHandler(
+      handlerName: 'playerTracks',
+      callback: (args) {
+        if (args.isEmpty || args.first is! Map) return null;
+        final data = Map<String, dynamic>.from(args.first as Map);
+        final qualities = (data['qualities'] as List<dynamic>? ?? const [])
+            .map((e) => e.toString())
+            .toList();
+        if (qualities.isNotEmpty) _onQualities(qualities);
+        final quality = data['activeQuality'] as String?;
+        if (quality != null && quality.isNotEmpty) _onQualityChanged(quality);
+        return null;
+      },
+    );
+    controller.addJavaScriptHandler(
+      handlerName: 'playerSize',
+      callback: (args) {
+        if (args.isEmpty || args.first is! Map) return null;
+        final data = Map<String, dynamic>.from(args.first as Map);
+        final w = (data['width'] as num?)?.toDouble() ?? 0;
+        final h = (data['height'] as num?)?.toDouble() ?? 0;
+        if (w > 0 && h > 0) _onAspectRatio(w / h);
+        return null;
+      },
+    );
+    controller.addJavaScriptHandler(
+      handlerName: 'playerError',
+      callback: (args) {
+        _onError(args.isEmpty ? 'Video haikuweza kuchezwa.' : args.first.toString());
+        return null;
+      },
+    );
+  }
+
+  String _shakaHtml(StreamInfo stream, Map<String, String> headers) {
+    final rawStreamUrl = stream.url.trim();
+    final sourceJson = jsonEncode(rawStreamUrl);
+    const forbiddenXhr = {
+      'referer',
+      'origin',
+      'user-agent',
+      'host',
+      'connection',
+      'cookie',
+      'content-length',
+      'accept-encoding',
+      'keep-alive',
+    };
+    final xhrHeaders = <String, String>{
+      for (final e in headers.entries)
+        if (!forbiddenXhr.contains(e.key.toLowerCase()) &&
+            !e.key.toLowerCase().startsWith('sec-') &&
+            e.value.trim().isNotEmpty)
+          e.key: e.value.trim(),
+    };
+    final headersJson = jsonEncode(xhrHeaders);
+    final clearKeys = <String, String>{};
+    if (stream.drm != null && stream.drm!.type == 'clearkey') {
+      for (final pair in stream.drm!.keys) {
+        final kid = pair.kid.trim().replaceAll('-', '').toLowerCase();
+        final key = pair.key.trim().replaceAll('-', '').toLowerCase();
+        if (kid.isNotEmpty && key.isNotEmpty) {
+          clearKeys[kid] = key;
+        }
+      }
+    }
+    final clearKeysJson = jsonEncode(clearKeys);
+    final hasExplicitReferer =
+        headerIgnoreCase(headers, 'referer') != null || headerIgnoreCase(headers, 'origin') != null;
+    final referrerMeta = hasExplicitReferer ? 'unsafe-url' : 'no-referrer';
+    final initialFit = switch (widget.fitMode) {
+      'cover' => 'cover',
+      'fill' => 'fill',
+      _ => 'contain',
+    };
+    final initialQualityJson = jsonEncode(widget.initialQuality);
+
+    return '''
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="referrer" content="$referrerMeta">
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+  <style>
+    html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000}
+    video{position:fixed;inset:0;width:100vw;height:100vh;object-fit:$initialFit;object-position:center;background:#000;pointer-events:none}
+  </style>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/mux.js/6.0.1/mux.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/shaka-player@4.16.12/dist/shaka-player.compiled.js"></script>
+</head>
+<body>
+  <video id="video" autoplay playsinline webkit-playsinline muted poster=""></video>
+  <script>
+    const video = document.getElementById('video');
+    let player = null;
+    let lastStateAt = 0;
+    let started = false;
+    let preferredLang = 'sw';
+    let preferredQuality = $initialQualityJson;
+    let isBuffering = true;
+    const requestHeaders = $headersJson;
+
+    function call(name, payload) {
+      try {
+        if (window.flutter_inappwebview) {
+          window.flutter_inappwebview.callHandler(name, payload);
+        }
+      } catch (_) {}
+    }
+    window.mixmaxSetFit = function (fit) {
+      video.style.objectFit = fit || 'contain';
+    };
+    function errorText(error) {
+      if (!error) return 'Video haikuweza kuchezwa.';
+      if (error.detail) error = error.detail;
+      return error.message || ('Shaka error ' + (error.code || 'unknown'));
+    }
+    function emitState(force) {
+      const now = Date.now();
+      if (!force && now - lastStateAt < 700) return;
+      lastStateAt = now;
+      call('playerState', {
+        playing: !video.paused && !video.ended,
+        buffering: isBuffering,
+        position: Number.isFinite(video.currentTime) ? video.currentTime : 0,
+        duration: Number.isFinite(video.duration) ? video.duration : 0
+      });
+    }
+    function trackHeight(track) {
+      if (track && track.height) return track.height;
+      const bw = track && track.bandwidth ? track.bandwidth : 0;
+      if (bw <= 0) return 0;
+      if (bw < 900000) return 360;
+      if (bw < 1800000) return 480;
+      if (bw < 3500000) return 720;
+      return 1080;
+    }
+    function pickClosestTrack(tracks, targetHeight) {
+      if (!tracks.length) return null;
+      let exact = tracks.find(t => trackHeight(t) === targetHeight);
+      if (exact) return exact;
+      return tracks.slice().sort((a, b) =>
+        Math.abs(trackHeight(a) - targetHeight) - Math.abs(trackHeight(b) - targetHeight)
+      )[0];
+    }
+    function emitTracks() {
+      if (!player) return;
+      const tracks = player.getVariantTracks() || [];
+      const heights = [...new Set(tracks.map(t => trackHeight(t)).filter(Boolean))].sort((a,b) => a-b);
+      const qualities = heights.length ? [...heights.map(h => h + 'p'), 'Auto'] : ['Auto'];
+      const active = tracks.find(t => t.active);
+      const abr = player.getConfiguration().abr.enabled;
+      const activeHeight = active ? trackHeight(active) + 'p' : preferredQuality;
+      call('playerTracks', {
+        qualities,
+        activeQuality: abr ? 'Auto' : activeHeight
+      });
+    }
+    async function unmutePlay() {
+      try {
+        video.muted = false;
+        await video.play();
+      } catch (_) {
+        try { video.muted = true; await video.play(); } catch (__) {}
+      }
+    }
+    function applyQuality(value) {
+      if (!player) return false;
+      preferredQuality = value || 'Auto';
+      if (preferredQuality === 'Auto') {
+        player.configure({
+          abr: {
+            enabled: true,
+            restrictions: { maxHeight: Infinity, maxBandwidth: Infinity }
+          }
+        });
+        return true;
+      }
+      if (preferredQuality === 'High') {
+        const tracks = player.getVariantTracks() || [];
+        if (!tracks.length) return false;
+        const best = tracks.slice().sort((a,b) => trackHeight(b) - trackHeight(a))[0];
+        player.configure({ abr: { enabled: false } });
+        try { player.selectVariantTrack(best, false); } catch (_) {}
+        return true;
+      }
+      const target = parseInt(preferredQuality, 10) || 480;
+      player.configure({
+        abr: { enabled: false, restrictions: { maxHeight: target } }
+      });
+      const tracks = player.getVariantTracks() || [];
+      const chosen = pickClosestTrack(tracks, target);
+      if (!chosen) return false;
+      try { player.selectVariantTrack(chosen, false); } catch (_) { return false; }
+      preferredQuality = trackHeight(chosen) + 'p';
+      return true;
+    }
+
+    window.mixmaxPlayer = {
+      play: () => unmutePlay(),
+      pause: () => video.pause(),
+      seek: value => {
+        if (Number.isFinite(value) && Number.isFinite(video.duration)) video.currentTime = value;
+      },
+      setMuted: muted => { video.muted = !!muted; },
+      setPlaybackRate: rate => { if (Number.isFinite(rate)) video.playbackRate = rate; },
+      setQuality: value => {
+        applyQuality(value);
+        setTimeout(emitTracks, 150);
+      },
+      setLanguage: value => {
+        preferredLang = (value === 'en') ? 'en' : 'sw';
+        if (player) { try { player.selectAudioLanguage(preferredLang); } catch (_) {} }
+      }
+    };
+
+    video.addEventListener('loadedmetadata', () => {
+      if (video.videoWidth > 0 && video.videoHeight > 0) {
+        call('playerSize', { width: video.videoWidth, height: video.videoHeight });
+      }
+    });
+    video.addEventListener('waiting', () => { isBuffering = true; emitState(true); });
+    video.addEventListener('playing', () => { isBuffering = false; emitState(true); });
+    video.addEventListener('canplay', () => { isBuffering = false; emitState(true); });
+    ['play','pause','seeking','seeked','timeupdate','durationchange','ended']
+      .forEach(name => video.addEventListener(name, () => emitState(name !== 'timeupdate')));
+
+    function isAdaptiveUrl(url) {
+      var u = String(url || '').toLowerCase().split('?')[0].split('#')[0];
+      return u.endsWith('.m3u8') || u.endsWith('.m3u') || u.endsWith('.mpd') || u.indexOf('m3u8') !== -1;
+    }
+
+    async function loadNative() {
+      video.removeAttribute('src');
+      video.src = $sourceJson;
+      video.load();
+      await unmutePlay();
+      isBuffering = false;
+      emitState(true);
+      started = true;
+    }
+
+    async function init() {
+      if (started) return;
+      try {
+        if (typeof shaka === 'undefined') throw new Error('Shaka haikupakiwa');
+        shaka.polyfill.installAll();
+        if (!shaka.Player.isBrowserSupported()) throw new Error('Kifaa hiki hakitumii Shaka Player.');
+        player = new shaka.Player();
+        await player.attach(video);
+        player.getNetworkingEngine().registerRequestFilter(function(type, request) {
+          Object.keys(requestHeaders || {}).forEach(function(key) {
+            var value = requestHeaders[key];
+            if (value == null || value === '') return;
+            try { request.headers[key] = String(value); } catch (e) {}
+          });
+          if (type === shaka.net.NetworkingEngine.RequestType.MANIFEST && !request.headers['Accept']) {
+            request.headers['Accept'] = 'application/dash+xml,application/vnd.apple.mpegurl,*/*';
+          }
+        });
+        player.addEventListener('error', event => {
+          var detail = event && event.detail ? event.detail : event;
+          var fatal = !detail || detail.severity === 2;
+          if (!started && !isAdaptiveUrl($sourceJson)) {
+            loadNative().catch(() => call('playerError', errorText(event)));
+            return;
+          }
+          if (fatal) call('playerError', errorText(event));
+        });
+        player.addEventListener('trackschanged', emitTracks);
+        player.addEventListener('variantchanged', emitTracks);
+        player.addEventListener('adaptation', emitTracks);
+        player.addEventListener('buffering', event => {
+          isBuffering = !!event.buffering;
+          call('playerState', {
+            playing: !video.paused,
+            buffering: isBuffering,
+            position: video.currentTime || 0,
+            duration: Number.isFinite(video.duration) ? video.duration : 0
+          });
+        });
+        player.configure({
+          abr: { enabled: true },
+          preferredAudioLanguage: 'sw',
+          streaming: {
+            bufferingGoal: 25,
+            rebufferingGoal: 1,
+            bufferBehind: 20,
+            stallEnabled: true,
+            stallThreshold: 0.3,
+            gapDetectionThreshold: 0.5,
+            retryParameters: { maxAttempts: 8, baseDelay: 300, backoffFactor: 1.3, timeout: 15000 }
+          },
+          manifest: {
+            retryParameters: { maxAttempts: 8, baseDelay: 400, backoffFactor: 1.5, timeout: 15000 }
+          },
+          drm: { clearKeys: $clearKeysJson }
+        });
+        await player.load($sourceJson);
+        started = true;
+        isBuffering = false;
+        applyQuality(preferredQuality);
+        emitTracks();
+        emitState(true);
+        await unmutePlay();
+      } catch (error) {
+        if (isAdaptiveUrl($sourceJson)) {
+          call('playerError', errorText(error));
+          return;
+        }
+        try {
+          if (player) { try { await player.destroy(); } catch (_) {} player = null; }
+          await loadNative();
+        } catch (_) {
+          call('playerError', errorText(error));
+        }
+      }
+    }
+    document.addEventListener('flutterInAppWebViewPlatformReady', init, {once:true});
+    setTimeout(() => { if (!started) init(); }, 400);
+  </script>
+</body>
+</html>
+''';
+  }
+}
+
+bool _looksLikeMediaUrl(String raw) {
+  final url = raw.trim().toLowerCase();
+  if (url.isEmpty) return false;
+  if (url.contains('player.php') ||
+      url.contains('/embed/') ||
+      url.contains('embed.php') ||
+      (url.contains('/player/') && url.contains('.php'))) {
+    return false;
+  }
+  final uri = Uri.tryParse(raw.trim());
+  final path = (uri?.path ?? url).toLowerCase();
+  if (path.endsWith('.m3u8') ||
+      path.endsWith('.mpd') ||
+      path.endsWith('.mp4') ||
+      path.endsWith('.webm') ||
+      path.endsWith('.mkv') ||
+      path.endsWith('.ts') ||
+      path.endsWith('.m4v')) {
+    return true;
+  }
+  if (url.contains('m3u8') ||
+      url.contains('mpd') ||
+      url.contains('format=mp4') ||
+      url.contains('type=hls') ||
+      url.contains('type=dash')) {
+    return true;
+  }
+  return false;
+}
+
+String _pageOrigin(String raw) {
+  final uri = Uri.tryParse(raw.trim());
+  if (uri == null || !uri.hasScheme || uri.host.isEmpty) {
+    return 'https://localhost/';
+  }
+  final port = (uri.hasPort && uri.port != 80 && uri.port != 443) ? ':${uri.port}' : '';
+  return '${uri.scheme}://${uri.host}$port/';
+}
+
+String _documentBase(String url, Map<String, String> headers) {
+  final ref = headerIgnoreCase(headers, 'referer');
+  if (ref != null) {
+    final parsed = Uri.tryParse(ref);
+    if (parsed != null && parsed.hasScheme && parsed.host.isNotEmpty) {
+      return ref;
+    }
+  }
+  final origin = headerIgnoreCase(headers, 'origin');
+  if (origin != null) {
+    final parsed = Uri.tryParse(origin);
+    if (parsed != null && parsed.hasScheme && parsed.host.isNotEmpty) {
+      return origin.endsWith('/') ? origin : '$origin/';
+    }
+  }
+  return _pageOrigin(url);
+}
+
+class _PlayerMessage extends StatelessWidget {
+  final IconData icon;
+  final String message;
+
+  const _PlayerMessage({required this.icon, required this.message});
+
+  @override
+  Widget build(BuildContext context) {
+    return ColoredBox(
+      color: Colors.black,
+      child: Center(
+        child: Padding(
+          padding: const EdgeInsets.all(20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(icon, color: Colors.white54, size: 44),
+              const SizedBox(height: 12),
+              Text(
+                message,
+                textAlign: TextAlign.center,
+                style: const TextStyle(color: Colors.white70, fontSize: 14),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}

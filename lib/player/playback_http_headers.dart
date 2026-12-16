@@ -1,8 +1,8 @@
 import 'cdn_token_headers.dart';
 
-/// Modern Android Chrome Mobile User-Agent. YouTube embeds, Cloudflare CDNs,
-/// and most IPTV/HLS/DASH servers reject custom app User-Agents (such as
-/// `MixMax/1.0 (Android)`) with 403 or blank pages.
+/// Modern Android Chrome Mobile User-Agent (mirrors JamboPlus).
+/// YouTube embeds, Cloudflare CDNs, and most IPTV/HLS/DASH servers reject
+/// custom app User-Agents (such as `MixMax/1.0 (Android)`) with 403 or blank pages.
 const playbackChromeUserAgent =
     'Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 '
     '(KHTML, like Gecko) Chrome/130.0.6723.107 Mobile Safari/537.36';
@@ -56,7 +56,7 @@ ParsedStreamUrl parseInlineHeaders(String rawUrl) {
     for (final pair in segment.split('&')) {
       final eqIdx = pair.indexOf('=');
       if (eqIdx > 0) {
-        final key = Uri.decodeComponent(pair.substring(0, eqIdx).trim());
+        final key = _tryDecode(pair.substring(0, eqIdx).trim());
         final value = _tryDecode(pair.substring(eqIdx + 1).trim());
         if (key.isNotEmpty && value.isNotEmpty) {
           headers[canonicalHeaderName(key)] = value;
@@ -108,13 +108,23 @@ String? extractYouTubeVideoId(String rawUrl) {
 
 bool isYouTubeUrl(String rawUrl) => extractYouTubeVideoId(rawUrl) != null;
 
+/// Public embed platforms that break if sent custom `X-Requested-With` or forged `Origin`.
+bool isPublicEmbedService(String rawUrl) {
+  final lower = parseInlineHeaders(rawUrl).url.toLowerCase();
+  return lower.contains('youtube.com') ||
+      lower.contains('youtu.be') ||
+      lower.contains('youtube-nocookie.com') ||
+      lower.contains('vimeo.com') ||
+      lower.contains('dailymotion.com');
+}
+
 /// Direct HLS/DASH/file URLs and plain HTTP streams.
 /// Auto-attaching stream-host `Origin`/`Referer` makes many of these servers
 /// respond 403. Tokenized CDNs (`tok_<jwt>`) and `.php` gateways still need them.
 bool isDirectMediaUrl(String rawUrl) {
   final u = parseInlineHeaders(rawUrl).url;
   if (u.isEmpty) return false;
-  if (isYouTubeUrl(u)) return false;
+  if (isPublicEmbedService(u)) return false;
   if (u.toLowerCase().contains('.php')) return false;
   if (CdnTokenHeaders.isTokenizedCdnUrl(u)) return false;
   final uri = Uri.tryParse(u);
@@ -129,11 +139,19 @@ bool isDirectMediaUrl(String rawUrl) {
       path.endsWith('.mkv') ||
       path.endsWith('.webm') ||
       path.endsWith('.aac') ||
-      path.endsWith('.mp3')) {
+      path.endsWith('.mp3') ||
+      path.endsWith('.m4a') ||
+      path.endsWith('.ogg') ||
+      path.endsWith('.flac') ||
+      path.endsWith('.wav')) {
     return true;
   }
   final lower = u.toLowerCase();
-  if (lower.contains('.m3u8') || lower.contains('.mpd') || lower.contains('type=hls') || lower.contains('type=dash')) {
+  if (lower.contains('.m3u8') ||
+      lower.contains('.mpd') ||
+      lower.contains('type=hls') ||
+      lower.contains('type=dash') ||
+      lower.contains('format=mp4')) {
     return true;
   }
   if (_isLikelyIptvLiveUrl(u)) return true;
@@ -141,8 +159,8 @@ bool isDirectMediaUrl(String rawUrl) {
   return false;
 }
 
-/// HTML / PHP / embed pages that should be resolved via [EmbedApiResolver]
-/// or loaded directly as a web document in the WebView.
+/// HTML / PHP / embed pages and non-media HTTPS web pages stay in WebView
+/// (mirrors JamboPlus [isGatewayPlaybackUrl]).
 bool isGatewayPlaybackUrl(String rawUrl) {
   final u = parseInlineHeaders(rawUrl).url;
   if (u.isEmpty) return false;
@@ -156,7 +174,8 @@ bool isGatewayPlaybackUrl(String rawUrl) {
       lower.contains('/player/')) {
     return true;
   }
-  return false;
+  final uri = Uri.tryParse(u);
+  return uri != null && uri.scheme == 'https';
 }
 
 bool _isDocumentPath(String path) {
@@ -184,7 +203,8 @@ bool _isGatewayLike(String lowerUrl) =>
     lowerUrl.contains('/player/') ||
     lowerUrl.contains('/play/');
 
-/// URL-derived baseline headers:
+/// URL-derived baseline headers (mirrors JamboPlus [playbackHttpHeaders]):
+/// - Public embed services (YouTube/Vimeo/Dailymotion) -> clean Chrome Mobile UA only.
 /// - Direct media -> clean Chrome player headers without auto same-host Origin/Referer.
 /// - Tokenized Azam/Nagra CDN (`tok_<jwt>`) -> Referer & Origin decoded from the JWT.
 /// - PHP / HTML gateway -> browser navigation headers + stream origin Referer/Origin.
@@ -199,6 +219,13 @@ Map<String, String> playbackHttpHeaders(String rawUrl) {
   }
   if (!parsed.hasScheme || !parsed.hasAuthority) return const {};
   if (parsed.scheme != 'http' && parsed.scheme != 'https') return const {};
+
+  if (isPublicEmbedService(u)) {
+    return const {
+      'User-Agent': playbackChromeUserAgent,
+      'Accept-Language': 'en-US,en;q=0.9,sw;q=0.8',
+    };
+  }
 
   if (isDirectMediaUrl(u)) {
     return const {
@@ -254,6 +281,8 @@ bool isLegacyDefaultUserAgent(String? ua) {
 /// - Explicit per-channel headers from admin or inline `|` syntax ALWAYS win.
 /// - Legacy default `MixMax/1.0 (Android)` falls back to [playbackChromeUserAgent]
 ///   so CDNs & YouTube never reject requests.
+/// - Public embed services (YouTube/Vimeo/Dailymotion) never get `X-Requested-With`
+///   or browser-only navigation headers injected.
 /// - Direct media URLs strip browser-only `Sec-Fetch-*` headers and set `Accept: */*`,
 ///   while preserving any explicit admin `Referer` / `Origin`.
 Map<String, String> mergePlaybackHeaders(
@@ -269,6 +298,7 @@ Map<String, String> mergePlaybackHeaders(
     final name = canonicalHeaderName(rawName.trim());
     final value = rawValue.trim();
     if (name.isEmpty || value.isEmpty) return;
+    if (name == 'User-Agent' && isLegacyDefaultUserAgent(value)) return;
     merged.removeWhere((key, _) => key.toLowerCase() == name.toLowerCase());
     merged[name] = value;
   }
@@ -290,6 +320,7 @@ Map<String, String> mergePlaybackHeaders(
       final k = canonicalHeaderName(key.trim());
       final v = value.trim();
       if (k.isNotEmpty && v.isNotEmpty) {
+        if (k == 'User-Agent' && isLegacyDefaultUserAgent(v)) return;
         explicitApi[k] = v;
         putHeader(k, v);
       }
@@ -315,7 +346,8 @@ Map<String, String> mergePlaybackHeaders(
         merged.removeWhere((key, _) => key.toLowerCase() == 'referer');
       }
     }
-    if (!explicitApi.keys.any((k) => k.toLowerCase() == 'accept')) {
+    if (!explicitApi.keys.any((k) => k.toLowerCase() == 'accept') &&
+        !parsed.inlineHeaders.keys.any((k) => k.toLowerCase() == 'accept')) {
       merged['Accept'] = '*/*';
     }
   }
@@ -325,7 +357,7 @@ Map<String, String> mergePlaybackHeaders(
 
   // Guarantee a clean browser User-Agent if none was explicitly provided.
   final ua = headerIgnoreCase(merged, 'user-agent');
-  if (ua == null || ua.isEmpty) {
+  if (ua == null || isLegacyDefaultUserAgent(ua)) {
     putHeader('User-Agent', playbackChromeUserAgent);
   }
 
@@ -347,9 +379,10 @@ Map<String, String>? pageRetryHeaders(Map<String, String> current, String stream
   };
 }
 
-/// Filters headers for Android WebView `loadRequest` (WebView rejects
-/// `User-Agent`, `Origin`, `Host`, `Connection`, etc. in `additionalHttpHeaders`).
-Map<String, String> webViewLoadHeaders(Map<String, String> headers) {
+/// Filters headers for Android WebView `URLRequest` (WebView rejects
+/// `User-Agent`, `Origin`, `Host`, `Connection`, etc. in `additionalHttpHeaders`,
+/// and public embed services must never receive `X-Requested-With`).
+Map<String, String> webViewLoadHeaders(Map<String, String> headers, [String targetUri = '']) {
   const drop = {
     'connection',
     'user-agent',
@@ -359,10 +392,18 @@ Map<String, String> webViewLoadHeaders(Map<String, String> headers) {
     'keep-alive',
     'origin',
   };
-  return {
+  final isPublic = targetUri.isNotEmpty && isPublicEmbedService(targetUri);
+  final result = <String, String>{
     for (final e in headers.entries)
-      if (!drop.contains(e.key.toLowerCase()) && e.value.trim().isNotEmpty) e.key: e.value.trim(),
+      if (!drop.contains(e.key.toLowerCase()) &&
+          (!isPublic || e.key.toLowerCase() != 'x-requested-with') &&
+          e.value.trim().isNotEmpty)
+        e.key: e.value.trim(),
   };
+  if (targetUri.isNotEmpty && !isPublic && _isGatewayLike(targetUri.toLowerCase())) {
+    result.putIfAbsent('X-Requested-With', () => playbackAppPackageMarker);
+  }
+  return result;
 }
 
 String? headerIgnoreCase(Map<String, String> headers, String name) {

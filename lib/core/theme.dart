@@ -8,6 +8,7 @@ class MX {
   static const surface2 = Color(0xFF222226);
   static const border = Color(0xFF2E2E33);
   static const live = Color(0xFFE53935);
+  static const free = Color(0xFF1E9E52);
   static const text = Colors.white;
   static const textDim = Color(0xFFB5B5BC);
   static const gold = Color(0xFFFFC928);

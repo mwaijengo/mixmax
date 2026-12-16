@@ -6,6 +6,7 @@ import 'core/api.dart';
 import 'core/theme.dart';
 import 'screens/shell.dart';
 import 'state/app_state.dart';
+import 'state/radio_controller.dart';
 import 'widgets/common.dart';
 
 void main() {
@@ -18,8 +19,18 @@ void main() {
     systemNavigationBarIconBrightness: Brightness.light,
   ));
   final state = AppState(Api());
-  runApp(ChangeNotifierProvider.value(value: state, child: const MixMaxApp()));
+  final radio = RadioController();
+  runApp(
+    MultiProvider(
+      providers: [
+        ChangeNotifierProvider.value(value: state),
+        ChangeNotifierProvider.value(value: radio),
+      ],
+      child: const MixMaxApp(),
+    ),
+  );
   state.bootstrap();
+  radio.init();
 }
 
 class MixMaxApp extends StatelessWidget {

@@ -9,6 +9,7 @@ import 'dashboard_page.dart';
 import 'data_page.dart';
 import 'matches_page.dart';
 import 'notifications_page.dart';
+import 'offers_page.dart';
 import 'payments_page.dart';
 import 'remote_settings_pages.dart';
 import 'settings_page.dart';
@@ -32,6 +33,7 @@ final _primary = <_NavItem>[
 
 /// Secondary destinations, opened from "More" on phones or listed below on wide screens.
 final _more = <_NavItem>[
+  _NavItem('offers', 'Offers (Ofa)', Icons.local_offer_rounded, (_) => const OffersPage()),
   _NavItem('notifications', 'Notifications', Icons.campaign_rounded, (_) => const NotificationsPage()),
   _NavItem('payments', 'Payments', Icons.payments_rounded, (_) => const PaymentsPage()),
   _NavItem('banners', 'Banners', Icons.view_carousel_rounded, (_) => const BannersPage()),

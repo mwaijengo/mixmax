@@ -1,9 +1,9 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
-import 'package:better_player_plus/better_player_plus.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:video_player/video_player.dart' as vp;
 import 'package:wakelock_plus/wakelock_plus.dart';
@@ -15,6 +15,7 @@ import '../models/models.dart';
 import '../player/playback_http_headers.dart';
 import '../state/app_state.dart';
 import '../widgets/common.dart';
+import '../widgets/native_stream_player.dart';
 import '../widgets/web_stream_player.dart';
 
 class PlayerScreen extends StatefulWidget {
@@ -26,42 +27,48 @@ class PlayerScreen extends StatefulWidget {
 }
 
 class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver {
-  /// ExoPlayer engine (quality switching, DRM).
-  BetterPlayerController? _c;
-  /// Basic engine (Flutter's own player), used when the admin picks it or ExoPlayer fails.
+  /// Shared controller for native Android ExoPlayer and InAppWebView player.
+  final WebStreamController _streamController = WebStreamController();
+
+  /// Basic engine (Flutter's video_player), used when chosen or as fallback.
   vp.VideoPlayerController? _v;
-  /// 'exo', 'webview', 'basic' or 'youtube': the engine playing right now.
+
+  /// 'exo', 'webview', 'basic', or 'youtube'.
   String _engine = 'exo';
-  /// Web player engine (Shaka Player in a WebView).
-  WebStreamController? _w;
-  /// Engines to try for this stream, best first (PlayerEngines.orderFor), and the one in use.
   List<String> _order = const ['exo'];
   int _orderIdx = 0;
 
   StreamInfo? _stream;
   PlayerSettings _settings = const PlayerSettings();
-  /// Variant the user picked in the player; null = automatic (or the default from Settings).
-  BetterPlayerAsmsTrack? _track;
+  Map<String, String> _resolvedHeaders = const {};
+
+  /// Playback state driven by native ExoPlayer / WebView / video_player.
+  bool _playing = false;
   bool _buffering = false;
-  Timer? _qualityTimer;
+  Duration _position = Duration.zero;
+  Duration _duration = Duration.zero;
+  double _aspect = 16 / 9;
+
+  /// Available quality labels (e.g. ['360p', '480p', '720p', 'Auto']) and active selection.
+  List<String> _qualities = const [];
+  String _selectedQuality = 'Auto';
+
   Timer? _startTimer;
-  /// Bumped on every open, so callbacks from an old player are ignored.
+  Timer? _bufferSafetyTimer;
   int _session = 0;
+  int _reloadToken = 0;
 
   bool _loading = true;
   String? _error;
   bool _needsSubscription = false;
-  bool _youtubeEmbedBlocked = false;
   int _retries = 0;
 
   bool _locked = false;
   bool _controlsVisible = true;
   bool _fullscreen = false;
 
-  /// Keeps the player itself alive when the layout switches between portrait and full screen,
-  /// so rotating doesn't rebuild the video (faster, no black flash).
+  /// Keeps the active player widget alive across portrait <-> fullscreen layout switches.
   final _videoKey = GlobalKey();
-  /// contain | fit | fill | cover, one button cycles through them.
   late String _fit = context.read<AppState>().videoFit;
   String? _fitToast;
   Timer? _fitToastTimer;
@@ -75,17 +82,26 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
 
   AppState get _state => context.read<AppState>();
 
+  bool get _useAndroidNative =>
+      !kIsWeb && defaultTargetPlatform == TargetPlatform.android && _engine == 'exo';
+
+  bool get _isInteractiveEmbed =>
+      _engine == 'youtube' || (_engine == 'webview' && (_stream?.isGateway ?? false));
+
+  bool get _useWebView => _engine == 'youtube' || _engine == 'webview';
+
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     WakelockPlus.enable();
     _settings = context.read<AppState>().config.player;
+    _selectedQuality = _initialQualityForPref(_state.quality);
     _load();
     _loadMatch();
     _matchTimer = Timer.periodic(const Duration(seconds: 30), (_) => _loadMatch());
     _ticker = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (mounted && (_match != null || _v != null || _w != null)) setState(() {});
+      if (mounted && (_match != null || _v != null)) setState(() {});
     });
   }
 
@@ -95,10 +111,10 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     _hideTimer?.cancel();
     _matchTimer?.cancel();
     _ticker?.cancel();
-    _qualityTimer?.cancel();
     _startTimer?.cancel();
+    _bufferSafetyTimer?.cancel();
     _fitToastTimer?.cancel();
-    _closePlayers();
+    _closeBasicPlayer();
     WakelockPlus.disable();
     SystemChrome.setPreferredOrientations([DeviceOrientation.portraitUp]);
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
@@ -111,6 +127,13 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     if (s == AppLifecycleState.resumed && !_loading && _error == null) _play();
   }
 
+  String _initialQualityForPref(QualityPref pref) => switch (pref) {
+        QualityPref.auto => 'Auto',
+        QualityPref.high => 'High',
+        QualityPref.medium => '${_settings.mediumMaxHeight}p',
+        QualityPref.low => '360p',
+      };
+
   // ---------- Data ----------
 
   Future<void> _load() async {
@@ -121,12 +144,24 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     });
     try {
       final (stream, settings) = await _state.streamFor(widget.channel.id);
+      if (!mounted) return;
       _stream = stream;
       _settings = settings;
-      _track = null;
+      _resolvedHeaders = mergePlaybackHeaders(
+        stream.url,
+        fromApi: stream.headers.isEmpty ? null : stream.headers,
+        fallbackUserAgent: settings.userAgent,
+      );
+      _selectedQuality = _initialQualityForPref(_state.quality);
+      _qualities = const [];
       _retries = 0;
-      // Admin's channel choice > user's Settings choice > admin default > best for the link type.
       _order = PlayerEngines.orderFor(stream, settings, _state.playerEngine);
+      // On non-Android platforms where our Kotlin native player does not run,
+      // skip straight to webview/basic if exo was chosen.
+      if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) {
+        final nonAndroid = _order.where((e) => e != 'exo').toList();
+        if (nonAndroid.isNotEmpty) _order = nonAndroid;
+      }
       _orderIdx = 0;
       _engine = _order.first;
       await _open();
@@ -140,199 +175,171 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     }
   }
 
-  Map<String, String> _headers(StreamInfo s) => mergePlaybackHeaders(
-        s.url,
-        fromApi: s.headers.isEmpty ? null : s.headers,
-        fallbackUserAgent: _settings.userAgent,
-      );
-
-  BetterPlayerDataSource _source(StreamInfo s) {
-    final headers = _headers(s);
-    BetterPlayerDrmConfiguration? drm;
-    final d = s.drm;
-    // Without a license link, Widevine channels play with just the headers (no DRM session).
-    // ClearKey works only with keys: the player treats any license link as Widevine.
-    if (d != null && d.type == 'widevine' && (d.licenseUrl ?? '').isNotEmpty) {
-      drm = BetterPlayerDrmConfiguration(drmType: BetterPlayerDrmType.widevine, licenseUrl: d.licenseUrl, headers: headers);
-    } else if (d != null && d.type == 'clearkey' && d.keys.isNotEmpty) {
-      drm = BetterPlayerDrmConfiguration(
-        drmType: BetterPlayerDrmType.clearKey,
-        clearKey: BetterPlayerClearKeyUtils.generateKey({for (final k in d.keys) k.kid: k.key}),
-      );
-    }
-    final st = _settings;
-    return BetterPlayerDataSource.network(
-      s.url,
-      liveStream: st.liveStream,
-      headers: headers,
-      videoFormat: s.isDash ? BetterPlayerVideoFormat.dash : (s.isHls ? BetterPlayerVideoFormat.hls : null),
-      drmConfiguration: drm,
-      useAsmsTracks: true,
-      useAsmsAudioTracks: true,
-      useAsmsSubtitles: false,
-      cacheConfiguration: const BetterPlayerCacheConfiguration(
-        useCache: true,
-        maxCacheSize: 150 * 1024 * 1024,
-        maxCacheFileSize: 15 * 1024 * 1024,
-      ),
-      bufferingConfiguration: BetterPlayerBufferingConfiguration(
-        minBufferMs: st.minBufferMs,
-        maxBufferMs: st.maxBufferMs < st.minBufferMs ? st.minBufferMs : st.maxBufferMs,
-        bufferForPlaybackMs: st.bufferForPlaybackMs,
-        bufferForPlaybackAfterRebufferMs: st.bufferForPlaybackAfterRebufferMs,
-      ),
-    );
-  }
-
-  void _closePlayers() {
-    final c = _c;
+  void _closeBasicPlayer() {
     final v = _v;
-    _c = null;
     _v = null;
-    c?.removeEventsListener(_onPlayerEvent);
-    c?.dispose(forceDispose: true);
     v?.removeListener(_onBasicEvent);
     v?.dispose();
-    final w = _w;
-    _w = null;
-    w?.close();
   }
 
   Future<void> _open() async {
     final src = _stream;
     if (src == null) return;
     final session = ++_session;
-    _qualityTimer?.cancel();
     _startTimer?.cancel();
+    _bufferSafetyTimer?.cancel();
+    _closeBasicPlayer();
+
     setState(() {
-      _closePlayers();
       _loading = true;
-      _buffering = false;
+      _playing = false;
+      _buffering = true;
+      _position = Duration.zero;
+      _duration = Duration.zero;
+      _aspect = 16 / 9;
+      _qualities = const [];
       _error = null;
-      _youtubeEmbedBlocked = false;
+      _reloadToken++;
     });
-    // No picture within the admin's start timeout counts as a failure (covers links that hang).
+
+    // For YouTube and HTML embeds (matching JamboPlus), never kill the WebView with a
+    // hard start timeout — clear the loading spinner shortly after the iframe mounts.
+    if (_isInteractiveEmbed) {
+      _bufferSafetyTimer = Timer(const Duration(milliseconds: 1400), () {
+        if (mounted && session == _session && _error == null) {
+          setState(() {
+            _loading = false;
+            _buffering = false;
+            _playing = true;
+          });
+        }
+      });
+      return;
+    }
+
+    // For direct streams (native ExoPlayer / Shaka / basic), switch engine if it hangs.
     _startTimer = Timer(Duration(seconds: _settings.startTimeoutSeconds), () {
       if (mounted && session == _session && _loading) _handleStreamError();
     });
 
-    // YouTube links play in YouTube's embedded player; unresolved PHP/HTML gateways load as embed pages;
-    // direct HLS/DASH/file streams run in Shaka Player inside the WebView.
-    if (_engine == 'webview' || _engine == 'youtube') {
-      final clearKeys = <String, String>{
-        if (src.drm != null && src.drm!.type == 'clearkey')
-          for (final k in src.drm!.keys)
-            if (k.kid.isNotEmpty && k.key.isNotEmpty)
-              k.kid.replaceAll('-', '').toLowerCase(): k.key.replaceAll('-', '').toLowerCase(),
-      };
-      late final WebStreamController w;
-      w = WebStreamController(
-        url: src.url,
-        youTubeId: _engine == 'youtube' ? src.youTubeId : null,
-        isEmbedPage: _engine == 'webview' && src.isGateway,
-        isHls: src.isHls,
-        isDash: src.isDash,
-        headers: _headers(src),
-        clearKeys: clearKeys,
-        bufferSeconds: (_settings.minBufferMs / 1000).round().clamp(5, 60),
-        rebufferSeconds: (_settings.bufferForPlaybackMs / 1000).ceil().clamp(1, 5),
-        onChanged: () {
-          if (mounted && session == _session) setState(() => _buffering = w.buffering);
-        },
-        onStarted: () {
-          if (mounted && session == _session) {
-            _started();
-            _applyQuality();
-          }
-        },
-        onError: (reason) {
-          if (!mounted || session != _session) return;
-          if (_engine == 'youtube' && (reason.contains(' 101 ') || reason.contains(' 150 '))) {
-            _startTimer?.cancel();
-            setState(() {
-              _closePlayers();
-              _loading = false;
-              _youtubeEmbedBlocked = true;
-              _error = 'Mmiliki wa video hii ya YouTube amezuia kuicheza ndani ya app nyingine.';
-            });
-            return;
-          }
-          _handleStreamError();
-        },
-      );
-      setState(() => _w = w);
-      return;
-    }
-
-    if (_engine == 'basic') {
+    if (_engine == 'basic' || (!_useAndroidNative && !_useWebView)) {
       final v = vp.VideoPlayerController.networkUrl(
         Uri.parse(src.url),
         formatHint: src.isDash ? vp.VideoFormat.dash : (src.isHls ? vp.VideoFormat.hls : null),
-        httpHeaders: _headers(src),
+        httpHeaders: _resolvedHeaders,
       );
       setState(() => _v = v);
       try {
         await v.initialize();
-        if (!mounted || session != _session) return;
+        if (!mounted || session != _session) {
+          v.dispose();
+          return;
+        }
         v.addListener(_onBasicEvent);
         await v.play();
-        _started();
+        if (mounted && session == _session) {
+          setState(() {
+            _playing = true;
+            _buffering = false;
+            _aspect = v.value.aspectRatio > 0 ? v.value.aspectRatio : 16 / 9;
+          });
+          _started();
+        }
       } catch (_) {
         if (mounted && session == _session) _handleStreamError();
       }
       return;
     }
 
-    final c = BetterPlayerController(const BetterPlayerConfiguration(
-      autoPlay: true,
-      // The box around the player is sized for the chosen fit (see _videoLayer), so fill it.
-      // expandToFill: false stops BetterPlayer from re-centring the video in its own 16:9 box,
-      // which is what left black bars on the sides of a wide screen.
-      fit: BoxFit.fill,
-      aspectRatio: 16 / 9,
-      expandToFill: false,
-      handleLifecycle: false, // didChangeAppLifecycleState does this
-      autoDispose: false,
-      controlsConfiguration: BetterPlayerControlsConfiguration(showControls: false),
-    ));
-    c.addEventsListener(_onPlayerEvent);
-    setState(() => _c = c);
-    try {
-      await c.setupDataSource(_source(src));
-    } catch (_) {
-      if (mounted && session == _session) _handleStreamError();
-    }
+    // NativeStreamPlayer / WebStreamPlayer mounts directly from build() via _reloadToken.
   }
 
   void _started() {
     _startTimer?.cancel();
+    _bufferSafetyTimer?.cancel();
+    if (!mounted) return;
     setState(() {
       _loading = false;
+      _buffering = false;
       _retries = 0;
     });
     _scheduleHide();
   }
 
-  void _onPlayerEvent(BetterPlayerEvent e) {
-    if (!mounted) return;
-    switch (e.betterPlayerEventType) {
-      case BetterPlayerEventType.initialized:
-        _started();
-        _applyQuality();
-      case BetterPlayerEventType.bufferingStart:
-        setState(() => _buffering = true);
-      case BetterPlayerEventType.bufferingEnd:
-        setState(() => _buffering = false);
-      case BetterPlayerEventType.exception:
-        _c?.removeEventsListener(_onPlayerEvent);
-        _handleStreamError();
-      case BetterPlayerEventType.play:
-      case BetterPlayerEventType.pause:
-      case BetterPlayerEventType.changedTrack:
-        setState(() {});
-      default:
-        break;
+  void _onPlaybackState(
+    int session, {
+    bool? playing,
+    bool? buffering,
+    double? position,
+    double? duration,
+  }) {
+    if (!mounted || session != _session) return;
+    final isNowPlaying = playing == true || (position != null && position > 0);
+    if (isNowPlaying && _loading) {
+      _started();
     }
+    setState(() {
+      if (playing != null) _playing = playing;
+      if (isNowPlaying) _playing = true;
+      if (isNowPlaying) {
+        _buffering = false;
+        _loading = false;
+      } else if (buffering != null) {
+        _buffering = buffering;
+      }
+      if (position != null && position.isFinite && position >= 0) {
+        _position = Duration(milliseconds: (position * 1000).round());
+      }
+      if (duration != null && duration.isFinite && duration >= 0) {
+        _duration = Duration(milliseconds: (duration * 1000).round());
+      }
+    });
+  }
+
+  void _onQualities(int session, List<String> items) {
+    if (!mounted || session != _session || items.isEmpty) return;
+    final heights = <int>{};
+    for (final q in items) {
+      if (q.toLowerCase() == 'auto') continue;
+      final n = int.tryParse(q.replaceAll(RegExp(r'[^0-9]'), ''));
+      if (n != null && n > 0) heights.add(n);
+    }
+    final sorted = heights.toList()..sort((a, b) => b.compareTo(a));
+    final normalized = <String>['Auto', ...sorted.map((h) => '${h}p')];
+    if (!listEquals(normalized, _qualities)) {
+      setState(() => _qualities = normalized);
+    }
+  }
+
+  void _onQualityChanged(int session, String value) {
+    if (!mounted || session != _session || value.isEmpty) return;
+    if (value != _selectedQuality) {
+      setState(() => _selectedQuality = value);
+    }
+  }
+
+  void _onAspectRatio(int session, double aspect) {
+    if (!mounted || session != _session) return;
+    if (aspect.isFinite && aspect >= 0.3 && aspect <= 4.0 && (aspect - _aspect).abs() > 0.01) {
+      setState(() => _aspect = aspect);
+    }
+  }
+
+  void _onEngineError(int session, String message) {
+    if (!mounted || session != _session) return;
+    if (kDebugMode) debugPrint('MixMax Player ($_engine) error: $message');
+    if (_engine == 'youtube') {
+      _startTimer?.cancel();
+      _bufferSafetyTimer?.cancel();
+      setState(() {
+        _loading = false;
+        _buffering = false;
+        _playing = false;
+        _error = message.isNotEmpty ? message : _settings.errorMessage;
+      });
+      return;
+    }
+    _handleStreamError();
   }
 
   void _onBasicEvent() {
@@ -343,99 +350,21 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       _handleStreamError();
       return;
     }
-    if (v.value.isBuffering != _buffering) setState(() => _buffering = v.value.isBuffering);
-  }
-
-  /// HD/SD variants inside the stream, best first, one per height (or per bitrate when the
-  /// stream doesn't say the picture size). From ExoPlayer or the web player; empty otherwise.
-  List<BetterPlayerAsmsTrack> get _tracks {
-    final all = <BetterPlayerAsmsTrack>[
-      ...?_c?.betterPlayerAsmsTracks,
-      for (final t in _w?.tracks ?? const <({int id, int w, int h, int b})>[])
-        BetterPlayerAsmsTrack('${t.id}', t.w, t.h, t.b, 0, '', ''),
-    ];
-    final byKey = <String, BetterPlayerAsmsTrack>{};
-    for (final t in all) {
-      final h = t.height ?? 0, b = t.bitrate ?? 0;
-      if (h <= 0 && b <= 0) continue; // the "default" placeholder track
-      final key = h > 0 ? 'h$h' : 'b$b';
-      final cur = byKey[key];
-      if (cur == null || b > (cur.bitrate ?? 0)) byKey[key] = t;
-    }
-    final list = byKey.values.toList()
-      ..sort((a, b) {
-        final byH = (b.height ?? 0).compareTo(a.height ?? 0);
-        return byH != 0 ? byH : (b.bitrate ?? 0).compareTo(a.bitrate ?? 0);
+    final changed = v.value.isBuffering != _buffering || v.value.isPlaying != _playing;
+    if (changed) {
+      setState(() {
+        _buffering = v.value.isBuffering;
+        _playing = v.value.isPlaying;
       });
-    return list.length < 2 ? const [] : list;
-  }
-
-  /// Sends a quality choice (null = automatic) to whichever engine is playing.
-  void _setPlayerTrack(BetterPlayerAsmsTrack? t) {
-    if (_w != null) {
-      _w!.setQuality(t == null ? null : int.tryParse(t.id ?? ''));
-    } else if (_c != null) {
-      _c!.setTrack(t ?? BetterPlayerAsmsTrack.defaultTrack());
     }
   }
 
-  /// Starts on the user's default quality (Settings), or keeps the one they picked in this player.
-  /// The variant list can arrive a moment after playback starts, so this retries for a few seconds.
-  void _applyQuality() {
-    _qualityTimer?.cancel();
-    var tries = 0;
-    void attempt() {
-      if ((_c == null && _w == null) || !mounted) return;
-      final tracks = _tracks;
-      if (tracks.isEmpty) {
-        if (++tries < 20) _qualityTimer = Timer(const Duration(milliseconds: 500), attempt);
-        return;
-      }
-      final pick = _track != null ? _closest(tracks, _track!) : _forPref(tracks, _state.quality);
-      if (pick != null) _setPlayerTrack(pick);
-      setState(() {});
-    }
-
-    attempt();
-  }
-
-  BetterPlayerAsmsTrack? _forPref(List<BetterPlayerAsmsTrack> t, QualityPref q) => switch (q) {
-        QualityPref.auto => null,
-        QualityPref.high => t.first,
-        QualityPref.low => t.last,
-        QualityPref.medium => (t.first.height ?? 0) > 0
-            ? t.firstWhere((x) => (x.height ?? 0) <= _settings.mediumMaxHeight, orElse: () => t.last)
-            : t[t.length ~/ 2],
-      };
-
-  BetterPlayerAsmsTrack _closest(List<BetterPlayerAsmsTrack> t, BetterPlayerAsmsTrack want) {
-    final byH = (want.height ?? 0) > 0;
-    int gap(BetterPlayerAsmsTrack x) =>
-        byH ? ((x.height ?? 0) - want.height!).abs() : ((x.bitrate ?? 0) - (want.bitrate ?? 0)).abs();
-    return t.reduce((a, b) => gap(a) <= gap(b) ? a : b);
-  }
-
-  bool _sameTrack(BetterPlayerAsmsTrack a, BetterPlayerAsmsTrack b) =>
-      (a.height ?? 0) > 0 ? a.height == b.height : a.bitrate == b.bitrate;
-
-  String _trackLabel(BetterPlayerAsmsTrack t) =>
-      (t.height ?? 0) > 0 ? '${t.height}p' : '${((t.bitrate ?? 0) / 1000).round()} kbps';
-
-  String get _qualityLabel {
-    if (_track != null) return _trackLabel(_track!);
-    final pref = _state.quality;
-    if (pref == QualityPref.auto || _tracks.isEmpty) return 'Auto';
-    final p = _tracks.isEmpty ? null : _forPref(_tracks, pref);
-    return p == null ? pref.label : _trackLabel(p);
-  }
-
-  /// On a failure, switches straight to the next engine in the order (no waiting), so a link one
-  /// engine can't play starts quickly in another. When every engine has failed, starts over from
-  /// the first one with growing delays (admin: retries / retryDelaySeconds), then shows the
-  /// admin's message.
+  /// On failure, switches immediately to the next engine in `_order`. Once all engines
+  /// fail, retries up to `_settings.retries` with growing delays, then shows the error.
   void _handleStreamError() {
     if (!mounted) return;
     _startTimer?.cancel();
+    _bufferSafetyTimer?.cancel();
     final st = _settings;
     if (_orderIdx + 1 < _order.length) {
       _orderIdx++;
@@ -447,19 +376,24 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       _retries++;
       _orderIdx = 0;
       _engine = _order.first;
-      final session = _session;
+      final session = ++_session;
+      _closeBasicPlayer();
+      setState(() {
+        _loading = true;
+        _playing = false;
+        _buffering = true;
+      });
       Future.delayed(Duration(seconds: _retries * st.retryDelaySeconds), () {
         if (mounted && session == _session) _open();
       });
-      setState(() {
-        _closePlayers();
-        _loading = true;
-      });
       return;
     }
+    _session++;
+    _closeBasicPlayer();
     setState(() {
-      _closePlayers();
       _loading = false;
+      _playing = false;
+      _buffering = false;
       _error = st.errorMessage;
     });
   }
@@ -481,7 +415,6 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     _hideTimer?.cancel();
     _hideTimer = Timer(const Duration(seconds: 4), () {
       if (!mounted) return;
-      // Keep them up while paused / loading; hide once it is playing (or when locked).
       if (_locked || (_playing && _error == null)) {
         setState(() => _controlsVisible = false);
       } else {
@@ -492,7 +425,6 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
 
   void _toggleControls() {
     if (_locked) {
-      // Locked: a tap only flashes the unlock button.
       setState(() => _controlsVisible = true);
       _scheduleHide();
       return;
@@ -501,14 +433,417 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     if (_controlsVisible) _scheduleHide();
   }
 
-  /// Any button press keeps the controls up for another few seconds.
   VoidCallback _keep(VoidCallback f) => () {
         f();
         _scheduleHide();
       };
 
-  /// Everything shown over the video after a tap: top bar, -10 / play / +10, progress bar and
-  /// all option buttons. Used in portrait (compact) and full screen.
+  // Engine-neutral controls.
+  bool get _hasPlayer => _stream != null && _error == null;
+
+  Duration get _currentPosition => _v != null ? _v!.value.position : _position;
+  Duration get _currentDuration => _v != null ? _v!.value.duration : _duration;
+
+  void _play() {
+    if (_v != null) {
+      _v!.play();
+    } else if (!_isInteractiveEmbed) {
+      unawaited(_streamController.play());
+    }
+  }
+
+  void _pause() {
+    if (_v != null) {
+      _v!.pause();
+    } else if (!_isInteractiveEmbed) {
+      unawaited(_streamController.pause());
+    }
+  }
+
+  Future<void> _seekTo(Duration d) async {
+    if (_v != null) {
+      await _v!.seekTo(d);
+    } else if (!_isInteractiveEmbed) {
+      await _streamController.seek(d.inMilliseconds / 1000.0);
+    }
+  }
+
+  void _togglePlay() {
+    if (_error != null || !_hasPlayer) {
+      _retries = 0;
+      _state.forgetStream(widget.channel.id);
+      _load();
+      return;
+    }
+    if (_loading || !_playing) {
+      _play();
+      setState(() => _playing = true);
+      _scheduleHide();
+      return;
+    }
+    _pause();
+    setState(() => _playing = false);
+    _scheduleHide();
+  }
+
+  Future<void> _seekBy(int seconds) async {
+    if (!_hasPlayer || _isInteractiveEmbed) return;
+    var target = _currentPosition + Duration(seconds: seconds);
+    if (target < Duration.zero) target = Duration.zero;
+    final d = _currentDuration;
+    if (d > Duration.zero && target > d) target = d;
+    setState(() => _position = target);
+    await _seekTo(target);
+    _scheduleHide();
+  }
+
+  Future<void> _setFullscreen(bool on) async {
+    HapticFeedback.selectionClick();
+    final system = on
+        ? Future.wait([
+            SystemChrome.setPreferredOrientations([
+              DeviceOrientation.landscapeLeft,
+              DeviceOrientation.landscapeRight,
+            ]),
+            SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky),
+          ])
+        : Future.wait([
+            SystemChrome.setPreferredOrientations([DeviceOrientation.portraitUp]),
+            SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge),
+          ]);
+    setState(() {
+      _fullscreen = on;
+      _controlsVisible = true;
+    });
+    await system;
+    _scheduleHide();
+  }
+
+  // ---------- Picture fit ----------
+
+  static const _fits = ['contain', 'fit', 'fill', 'cover'];
+  static const _fitLabels = {
+    'contain': 'Kawaida · picha nzima',
+    'fit': 'Fit · jaza zaidi',
+    'fill': 'Stretch · vuta kujaza skrini',
+    'cover': 'Full · jaza skrini (zoom)',
+  };
+  static const _fitShort = {'contain': 'Kawaida', 'fit': 'Fit', 'fill': 'Stretch', 'cover': 'Full'};
+  static const _fitIcons = {
+    'contain': Icons.fit_screen_rounded,
+    'fit': Icons.aspect_ratio_rounded,
+    'fill': Icons.open_in_full_rounded,
+    'cover': Icons.zoom_out_map_rounded,
+  };
+
+  void _cycleFit() {
+    final next = _fits[(_fits.indexOf(_fit) + 1) % _fits.length];
+    HapticFeedback.selectionClick();
+    _fitToastTimer?.cancel();
+    setState(() {
+      _fit = next;
+      _fitToast = _fitLabels[next];
+    });
+    _state.setVideoFit(next);
+    if (_useWebView && !_isInteractiveEmbed) {
+      unawaited(_streamController.setFit(next));
+    }
+    _fitToastTimer = Timer(const Duration(milliseconds: 1300), () {
+      if (mounted) setState(() => _fitToast = null);
+    });
+    _scheduleHide();
+  }
+
+  double get _videoAspect => (_aspect.isFinite && _aspect >= 0.3 && _aspect <= 4.0) ? _aspect : 16 / 9;
+
+  Size _fitSize(double w, double h) {
+    final ar = _videoAspect;
+    final contain = (w / h > ar) ? Size(h * ar, h) : Size(w, w / ar);
+    final cover = (w / h > ar) ? Size(w, w / ar) : Size(h * ar, h);
+    return switch (_fit) {
+      'fill' => Size(w, h),
+      'cover' => cover,
+      'fit' => Size((contain.width + cover.width) / 2, (contain.height + cover.height) / 2),
+      _ => contain,
+    };
+  }
+
+  /// Renders the active playback engine.
+  /// - `WebStreamPlayer` (YouTube / HTML embed / Shaka) NEVER uses ClipRect/OverflowBox/
+  ///   AnimatedContainer so Android Hybrid Composition surfaces never go blank!
+  /// - `NativeStreamPlayer` & `VideoPlayer` use Flutter GPU Textures, so fit-sizing works seamlessly.
+  Widget _videoLayer() {
+    final src = _stream;
+    if (src == null || _error != null) return const SizedBox.expand();
+    final session = _session;
+
+    if (_useWebView) {
+      return SizedBox.expand(
+        child: WebStreamPlayer(
+          key: ValueKey('web|${widget.channel.id}|${src.url}|$_engine|$_reloadToken'),
+          stream: src,
+          headers: _resolvedHeaders,
+          fitMode: _fit,
+          initialQuality: _selectedQuality,
+          forceWebEmbed: _engine == 'webview' && src.isGateway,
+          controller: _streamController,
+          onState: ({playing, buffering, position, duration}) => _onPlaybackState(
+            session,
+            playing: playing,
+            buffering: buffering,
+            position: position,
+            duration: duration,
+          ),
+          onQualities: (items) => _onQualities(session, items),
+          onQualityChanged: (q) => _onQualityChanged(session, q),
+          onAspectRatio: (a) => _onAspectRatio(session, a),
+          onError: (msg) => _onEngineError(session, msg),
+          onFullscreenChanged: (isFull) {
+            if (mounted && _fullscreen != isFull) {
+              setState(() => _fullscreen = isFull);
+            }
+          },
+        ),
+      );
+    }
+
+    return LayoutBuilder(builder: (context, box) {
+      final s = _fitSize(box.maxWidth, box.maxHeight);
+      Widget? player;
+      if (_useAndroidNative) {
+        player = NativeStreamPlayer(
+          key: ValueKey('native|${widget.channel.id}|${src.url}|$_reloadToken'),
+          stream: src,
+          headers: _resolvedHeaders,
+          settings: _settings,
+          initialQuality: _selectedQuality,
+          controller: _streamController,
+          onState: ({playing, buffering, position, duration}) => _onPlaybackState(
+            session,
+            playing: playing,
+            buffering: buffering,
+            position: position,
+            duration: duration,
+          ),
+          onQualities: (items) => _onQualities(session, items),
+          onQualityChanged: (q) => _onQualityChanged(session, q),
+          onAspectRatio: (a) => _onAspectRatio(session, a),
+          onError: (msg) => _onEngineError(session, msg),
+        );
+      } else if (_v != null && _v!.value.isInitialized) {
+        player = vp.VideoPlayer(_v!);
+      }
+      if (player == null) return const SizedBox.expand();
+      return ClipRect(
+        child: OverflowBox(
+          minWidth: s.width,
+          maxWidth: s.width,
+          minHeight: s.height,
+          maxHeight: s.height,
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 220),
+            curve: Curves.easeOutCubic,
+            width: s.width,
+            height: s.height,
+            child: player,
+          ),
+        ),
+      );
+    });
+  }
+
+  void _toggleLock() {
+    setState(() {
+      _locked = !_locked;
+      _controlsVisible = !_locked;
+    });
+    showSnack(context, _locked ? 'Skrini imefungwa' : 'Skrini imefunguliwa');
+    _scheduleHide();
+  }
+
+  String get _qualityLabel => _selectedQuality == 'High' ? 'HD' : _selectedQuality;
+
+  void _chooseQuality() {
+    if (!_hasPlayer) return;
+    if (_engine == 'youtube') {
+      showSnack(context, 'Tumia kitufe cha mipangilio ndani ya YouTube kubadilisha ubora');
+      return;
+    }
+    if (_qualities.length < 2) {
+      final s = _stream;
+      final adaptive = s != null && (s.isHls || s.isDash);
+      showSnack(
+        context,
+        _loading
+            ? 'Subiri video ianze, kisha chagua ubora'
+            : (_engine == 'basic' && adaptive)
+                ? 'Badilisha Player kuwa ExoPlayer au Web ili kuchagua ubora'
+                : 'Kituo hiki kina ubora mmoja tu',
+      );
+      return;
+    }
+    void pick(String q) {
+      Navigator.pop(context);
+      setState(() => _selectedQuality = q);
+      unawaited(_streamController.setQuality(q));
+      showSnack(context, 'Ubora: $q');
+    }
+
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      builder: (ctx) => SafeArea(
+        child: ConstrainedBox(
+          constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(ctx).height * 0.7),
+          child: ListView(shrinkWrap: true, children: [
+            const Padding(
+              padding: EdgeInsets.only(bottom: 4),
+              child: Text(
+                'Ubora wa Picha',
+                textAlign: TextAlign.center,
+                style: TextStyle(fontSize: 18, fontWeight: FontWeight.w500),
+              ),
+            ),
+            for (final q in _qualities)
+              ListTile(
+                leading: Icon(
+                  _selectedQuality.toLowerCase() == q.toLowerCase()
+                      ? Icons.radio_button_checked
+                      : Icons.radio_button_off,
+                  color: MX.orange,
+                ),
+                title: Text(q, style: const TextStyle(fontWeight: FontWeight.w500)),
+                subtitle: q == 'Auto'
+                    ? const Text('Inabadilika kulingana na mtandao', style: TextStyle(fontSize: 12, color: MX.textDim))
+                    : null,
+                onTap: () => pick(q),
+              ),
+            const Padding(
+              padding: EdgeInsets.fromLTRB(16, 4, 16, 12),
+              child: Text(
+                'Ubora wa kuanzia kila kituo unaubadilisha kwenye Settings.',
+                textAlign: TextAlign.center,
+                style: TextStyle(fontSize: 12, color: MX.textDim),
+              ),
+            ),
+          ]),
+        ),
+      ),
+    );
+  }
+
+  // ---------- Progress model ----------
+
+  ({Duration pos, Duration total, bool seekable, bool live}) _progress() {
+    final m = _match;
+    if (m != null && m.isLive) {
+      final base = int.tryParse((m.minute ?? '').replaceAll(RegExp(r'[^0-9]'), ''));
+      Duration clock;
+      if (base != null) {
+        clock = Duration(minutes: base) + DateTime.now().difference(_matchFetchedAt);
+      } else {
+        clock = DateTime.now().difference(m.kickoffAt);
+      }
+      if (clock.isNegative) clock = Duration.zero;
+      return (pos: clock, total: const Duration(minutes: 90), seekable: false, live: true);
+    }
+    final d = _currentDuration;
+    if (_hasPlayer && d > Duration.zero && d < const Duration(hours: 12)) {
+      return (pos: _currentPosition, total: d, seekable: true, live: false);
+    }
+    return (pos: Duration.zero, total: Duration.zero, seekable: false, live: true);
+  }
+
+  // ---------- UI ----------
+
+  @override
+  Widget build(BuildContext context) {
+    final isLandscape = _fullscreen || MediaQuery.sizeOf(context).aspectRatio > 1.2;
+    return PopScope(
+      canPop: !_locked && !_fullscreen,
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) return;
+        if (_locked) {
+          showSnack(context, 'Fungua skrini kwanza (kitufe cha kufuli)');
+        } else if (_fullscreen) {
+          _setFullscreen(false);
+        }
+      },
+      child: Scaffold(
+        backgroundColor: Colors.black,
+        body: isLandscape ? _buildFullscreen() : _buildPortrait(),
+      ),
+    );
+  }
+
+  Widget _buildPortrait() {
+    return SafeArea(
+      child: Column(children: [
+        _header(),
+        AspectRatio(
+          aspectRatio: 16 / 9,
+          child: _isInteractiveEmbed
+              ? _videoArea()
+              : GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: _error != null ? null : _toggleControls,
+                  child: Stack(fit: StackFit.expand, children: [
+                    _videoArea(),
+                    if (_error == null) _controlsOverlay(full: false),
+                  ]),
+                ),
+        ),
+        Expanded(
+          child: IgnorePointer(
+            ignoring: _locked,
+            child: AnimatedOpacity(
+              opacity: _locked ? 0.35 : 1,
+              duration: const Duration(milliseconds: 200),
+              child: Column(children: [
+                _actionRow(),
+                const Divider(height: 1, color: MX.border),
+                Expanded(child: _otherChannels()),
+              ]),
+            ),
+          ),
+        ),
+      ]),
+    );
+  }
+
+  Widget _buildFullscreen() {
+    if (_isInteractiveEmbed) {
+      // Matches JamboPlus embed mode: never block taps on YouTube/embed controls,
+      // only float a compact top bar (back / rotate / reload).
+      return Stack(fit: StackFit.expand, children: [
+        _videoArea(),
+        SafeArea(
+          child: Align(
+            alignment: Alignment.topCenter,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              child: Row(children: [
+                _roundIcon(Icons.arrow_back_ios_new, () => _setFullscreen(false), small: true),
+                const Spacer(),
+                _roundIcon(Icons.refresh_rounded, () => _open(), small: true),
+                const SizedBox(width: 8),
+                _roundIcon(Icons.fullscreen_exit, () => _setFullscreen(false), small: true),
+              ]),
+            ),
+          ),
+        ),
+      ]);
+    }
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: _error != null ? null : _toggleControls,
+      child: Stack(fit: StackFit.expand, children: [
+        _videoArea(),
+        if (_error == null) _controlsOverlay(full: true),
+      ]),
+    );
+  }
+
   Widget _controlsOverlay({required bool full}) {
     final show = _controlsVisible;
     final iconGap = full ? 36.0 : 26.0;
@@ -619,353 +954,6 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
         onPressed: onTap,
       );
 
-  // Engine-neutral controls.
-  bool get _hasPlayer => _c != null || _v != null || _w != null;
-  bool get _playing => _w != null
-      ? _w!.playing
-          : (_v != null ? _v!.value.isPlaying : (_c?.isPlaying() ?? false));
-  Duration get _position => _w != null
-      ? _w!.position
-          : (_v?.value.position ?? _c?.videoPlayerController?.value.position ?? Duration.zero);
-  Duration get _duration => _w != null
-      ? _w!.duration
-          : (_v?.value.duration ?? _c?.videoPlayerController?.value.duration ?? Duration.zero);
-  void _play() {
-    if (_w != null) {
-      _w!.play();
-    } else if (_v != null) {
-      _v!.play();
-    } else {
-      _c?.play();
-    }
-  }
-
-  void _pause() {
-    if (_w != null) {
-      _w!.pause();
-    } else if (_v != null) {
-      _v!.pause();
-    } else {
-      _c?.pause();
-    }
-  }
-
-  Future<void> _seekTo(Duration d) async {
-    if (_w != null) return _w!.seekTo(d);
-    _v != null ? await _v!.seekTo(d) : await _c?.seekTo(d);
-  }
-
-  void _togglePlay() {
-    // Nothing playing (failed or never started): the play button starts the channel again.
-    if (_error != null || !_hasPlayer) {
-      _retries = 0;
-      _state.forgetStream(widget.channel.id);
-      _load();
-      return;
-    }
-    // Still starting (e.g. the video loaded but didn't autoplay): push it to play.
-    if (_loading || !_playing) {
-      _play();
-      setState(() {});
-      _scheduleHide();
-      return;
-    }
-    _pause();
-    setState(() {});
-    _scheduleHide();
-  }
-
-  Future<void> _seekBy(int seconds) async {
-    if (!_hasPlayer) return;
-    var target = _position + Duration(seconds: seconds);
-    if (target < Duration.zero) target = Duration.zero;
-    final d = _duration;
-    if (d > Duration.zero && target > d) target = d;
-    await _seekTo(target);
-    _scheduleHide();
-  }
-
-  Future<void> _setFullscreen(bool on) async {
-    HapticFeedback.selectionClick();
-    // Rotate and switch system bars together (not one after the other) for a quicker turn.
-    final system = on
-        ? Future.wait([
-            SystemChrome.setPreferredOrientations([DeviceOrientation.landscapeLeft, DeviceOrientation.landscapeRight]),
-            SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky),
-          ])
-        : Future.wait([
-            SystemChrome.setPreferredOrientations([DeviceOrientation.portraitUp]),
-            SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge),
-          ]);
-    setState(() {
-      _fullscreen = on;
-      _controlsVisible = true;
-    });
-    await system;
-    _scheduleHide();
-  }
-
-  // ---------- Picture fit ----------
-
-  static const _fits = ['contain', 'fit', 'fill', 'cover'];
-  static const _fitLabels = {
-    'contain': 'Kawaida · picha nzima',
-    'fit': 'Fit · jaza zaidi',
-    'fill': 'Stretch · vuta kujaza skrini',
-    'cover': 'Full · jaza skrini (zoom)',
-  };
-  static const _fitShort = {'contain': 'Kawaida', 'fit': 'Fit', 'fill': 'Stretch', 'cover': 'Full'};
-  static const _fitIcons = {
-    'contain': Icons.fit_screen_rounded,
-    'fit': Icons.aspect_ratio_rounded,
-    'fill': Icons.open_in_full_rounded,
-    'cover': Icons.zoom_out_map_rounded,
-  };
-
-  void _cycleFit() {
-    final next = _fits[(_fits.indexOf(_fit) + 1) % _fits.length];
-    HapticFeedback.selectionClick();
-    _fitToastTimer?.cancel();
-    setState(() {
-      _fit = next;
-      _fitToast = _fitLabels[next];
-    });
-    _state.setVideoFit(next);
-    _fitToastTimer = Timer(const Duration(milliseconds: 1300), () {
-      if (mounted) setState(() => _fitToast = null);
-    });
-    _scheduleHide();
-  }
-
-  /// Width / height of the picture itself (16:9 until the player knows).
-  double get _videoAspect {
-    double? a;
-    if (_c != null) {
-      final sz = _c!.videoPlayerController?.value.size;
-      if (sz != null && sz.width > 0 && sz.height > 0) a = sz.width / sz.height;
-    } else if (_v != null && _v!.value.isInitialized) {
-      a = _v!.value.aspectRatio;
-    } else if (_w != null) {
-      a = _w!.aspect;
-    }
-    return (a == null || !a.isFinite || a < 0.3 || a > 4) ? 16 / 9 : a;
-  }
-
-  /// Size of the picture in a W x H area for the current fit:
-  /// contain = whole picture, cover = fills (crops edges), fit = halfway between, fill = stretched.
-  Size _fitSize(double w, double h) {
-    final ar = _videoAspect;
-    final contain = (w / h > ar) ? Size(h * ar, h) : Size(w, w / ar);
-    final cover = (w / h > ar) ? Size(w, w / ar) : Size(h * ar, h);
-    return switch (_fit) {
-      'fill' => Size(w, h),
-      'cover' => cover,
-      'fit' => Size((contain.width + cover.width) / 2, (contain.height + cover.height) / 2),
-      _ => contain,
-    };
-  }
-
-  /// The player, sized and clipped for the chosen fit. Kept under one GlobalKey (see _videoKey).
-  Widget _videoLayer() => LayoutBuilder(builder: (context, box) {
-        final s = _fitSize(box.maxWidth, box.maxHeight);
-        Widget? player;
-        if (_c != null) {
-          // Tight size below + fit: fill + expandToFill: false = ExoPlayer fills exactly this box.
-          player = BetterPlayer(controller: _c!);
-        } else if (_w != null) {
-          player = WebStreamView(
-            key: ValueKey(_w),
-            controller: _w!,
-            interactive: _engine == 'webview' && (_stream?.isGateway ?? false),
-          );
-        } else if (_v != null && _v!.value.isInitialized) {
-          player = vp.VideoPlayer(_v!);
-        }
-        if (player == null) return const SizedBox.expand();
-        if (_w != null && _fit == 'contain') {
-          return Center(
-            child: SizedBox(width: s.width, height: s.height, child: player),
-          );
-        }
-        return ClipRect(
-          child: OverflowBox(
-            minWidth: s.width,
-            maxWidth: s.width,
-            minHeight: s.height,
-            maxHeight: s.height,
-            child: AnimatedContainer(
-              duration: const Duration(milliseconds: 220),
-              curve: Curves.easeOutCubic,
-              width: s.width,
-              height: s.height,
-              child: player,
-            ),
-          ),
-        );
-      });
-
-  void _toggleLock() {
-    setState(() {
-      _locked = !_locked;
-      _controlsVisible = !_locked;
-    });
-    showSnack(context, _locked ? 'Skrini imefungwa' : 'Skrini imefunguliwa');
-    _scheduleHide();
-  }
-
-  void _chooseQuality() {
-    final tracks = _tracks;
-    if (!_hasPlayer) return;
-    if (tracks.isEmpty) {
-      final s = _stream;
-      final adaptive = s != null && (s.isHls || s.isDash);
-      showSnack(
-        context,
-        _engine == 'youtube'
-            ? 'YouTube huchagua ubora wenyewe kulingana na mtandao wako'
-            : _loading
-                ? 'Subiri video ianze, kisha chagua ubora'
-                : (_engine == 'basic' && adaptive)
-                    ? 'Badilisha Player kuwa ExoPlayer au Web ili kuchagua ubora'
-                    : 'Kituo hiki kina ubora mmoja tu',
-      );
-      return;
-    }
-    final autoOn = _track == null && _state.quality == QualityPref.auto;
-    void pick(BetterPlayerAsmsTrack? t) {
-      Navigator.pop(context);
-      setState(() => _track = t);
-      _setPlayerTrack(t);
-      showSnack(context, t == null ? 'Ubora: Auto' : 'Ubora: ${_trackLabel(t)}');
-    }
-
-    Widget tile(String title, String? sub, bool on, VoidCallback onTap) => ListTile(
-          leading: Icon(on ? Icons.radio_button_checked : Icons.radio_button_off, color: MX.orange),
-          title: Text(title, style: const TextStyle(fontWeight: FontWeight.w500)),
-          subtitle: sub == null ? null : Text(sub, style: const TextStyle(fontSize: 12, color: MX.textDim)),
-          onTap: onTap,
-        );
-    final current = _track ?? (_state.quality == QualityPref.auto ? null : _forPref(tracks, _state.quality));
-    showModalBottomSheet(
-      context: context,
-      isScrollControlled: true,
-      builder: (ctx) => SafeArea(
-        child: ConstrainedBox(
-          constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(ctx).height * 0.7),
-          child: ListView(shrinkWrap: true, children: [
-            const Padding(
-              padding: EdgeInsets.only(bottom: 4),
-              child: Text('Ubora wa Picha', textAlign: TextAlign.center, style: TextStyle(fontSize: 18, fontWeight: FontWeight.w500)),
-            ),
-            tile('Auto', 'Inabadilika kulingana na mtandao', autoOn, () => pick(null)),
-            for (final t in tracks)
-              tile(
-                _trackLabel(t),
-                [if ((t.height ?? 0) >= 720) 'HD', if (t.bitrate != null && t.bitrate! > 0) '${(t.bitrate! / 1e6).toStringAsFixed(1)} Mbps'].join(' · '),
-                !autoOn && current != null && _sameTrack(current, t),
-                () => pick(t),
-              ),
-            const Padding(
-              padding: EdgeInsets.fromLTRB(16, 4, 16, 12),
-              child: Text('Ubora wa kuanzia kila kituo unaubadilisha kwenye Settings.', textAlign: TextAlign.center, style: TextStyle(fontSize: 12, color: MX.textDim)),
-            ),
-          ]),
-        ),
-      ),
-    );
-  }
-
-  // ---------- Progress model ----------
-
-  /// For a live match: match clock (from backend minute + time since fetch) out of 90:00.
-  /// For VOD/DVR streams: player position out of duration. Otherwise: pure live.
-  ({Duration pos, Duration total, bool seekable, bool live}) _progress() {
-    final m = _match;
-    if (m != null && m.isLive) {
-      final base = int.tryParse((m.minute ?? '').replaceAll(RegExp(r'[^0-9]'), ''));
-      Duration clock;
-      if (base != null) {
-        clock = Duration(minutes: base) + DateTime.now().difference(_matchFetchedAt);
-      } else {
-        clock = DateTime.now().difference(m.kickoffAt);
-      }
-      if (clock.isNegative) clock = Duration.zero;
-      return (pos: clock, total: const Duration(minutes: 90), seekable: false, live: true);
-    }
-    final d = _duration;
-    if (_hasPlayer && d > Duration.zero && d < const Duration(hours: 12)) {
-      return (pos: _position, total: d, seekable: true, live: false);
-    }
-    return (pos: Duration.zero, total: Duration.zero, seekable: false, live: true);
-  }
-
-  // ---------- UI ----------
-
-  @override
-  Widget build(BuildContext context) {
-    return PopScope(
-      canPop: !_locked && !_fullscreen,
-      onPopInvokedWithResult: (didPop, _) {
-        if (didPop) return;
-        if (_locked) {
-          showSnack(context, 'Fungua skrini kwanza (kitufe cha kufuli)');
-        } else if (_fullscreen) {
-          _setFullscreen(false);
-        }
-      },
-      child: Scaffold(
-        backgroundColor: Colors.black,
-        // While the screen is turning, the size can be landscape before _fullscreen catches up
-        // (or the other way round). Pick the layout by the real shape so nothing overflows.
-        body: (_fullscreen || MediaQuery.sizeOf(context).aspectRatio > 1.2) ? _buildFullscreen() : _buildPortrait(),
-      ),
-    );
-  }
-
-  Widget _buildPortrait() {
-    return SafeArea(
-      child: Column(children: [
-        _header(),
-        AspectRatio(
-          aspectRatio: 16 / 9,
-          child: GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onTap: _toggleControls,
-            child: Stack(fit: StackFit.expand, children: [
-              _videoArea(),
-              _controlsOverlay(full: false),
-            ]),
-          ),
-        ),
-        Expanded(
-          child: IgnorePointer(
-            ignoring: _locked,
-            child: AnimatedOpacity(
-              opacity: _locked ? 0.35 : 1,
-              duration: const Duration(milliseconds: 200),
-              child: Column(children: [
-                _actionRow(),
-                const Divider(height: 1, color: MX.border),
-                Expanded(child: _otherChannels()),
-              ]),
-            ),
-          ),
-        ),
-      ]),
-    );
-  }
-
-  Widget _buildFullscreen() {
-    return GestureDetector(
-      behavior: HitTestBehavior.opaque,
-      onTap: _toggleControls,
-      child: Stack(fit: StackFit.expand, children: [
-        _videoArea(),
-        _controlsOverlay(full: true),
-      ]),
-    );
-  }
-
   Widget _roundIcon(IconData icon, VoidCallback onTap, {bool big = false, bool small = false}) => Material(
         color: Colors.black45,
         shape: const CircleBorder(),
@@ -1020,7 +1008,13 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
               ]),
           ]),
         ),
-        if (!_locked || !_fullscreen) _lockButton(),
+        if (_isInteractiveEmbed)
+          IconButton(
+            tooltip: 'Onyesha upya',
+            icon: const Icon(Icons.refresh_rounded, size: 24),
+            onPressed: () => _open(),
+          ),
+        if (!_isInteractiveEmbed && (!_locked || !_fullscreen)) _lockButton(),
       ]),
     );
   }
@@ -1029,45 +1023,50 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     return Container(
       color: Colors.black,
       child: Stack(fit: StackFit.expand, children: [
-        RepaintBoundary(child: KeyedSubtree(key: _videoKey, child: _videoLayer())),
-        // Name of the fit just picked, fades out.
-        Positioned(
-          top: 14,
-          left: 0,
-          right: 0,
-          child: IgnorePointer(
-            child: Center(
-              child: AnimatedOpacity(
-                opacity: _fitToast == null ? 0 : 1,
-                duration: const Duration(milliseconds: 200),
-                child: Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
-                  decoration: BoxDecoration(color: Colors.black.withAlpha(170), borderRadius: BorderRadius.circular(20)),
-                  child: Row(mainAxisSize: MainAxisSize.min, children: [
-                    Icon(_fitIcons[_fit], size: 16, color: MX.orange),
-                    const SizedBox(width: 6),
-                    Text(_fitToast ?? '', style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
-                  ]),
+        KeyedSubtree(key: _videoKey, child: _videoLayer()),
+        if (!_isInteractiveEmbed)
+          Positioned(
+            top: 14,
+            left: 0,
+            right: 0,
+            child: IgnorePointer(
+              child: Center(
+                child: AnimatedOpacity(
+                  opacity: _fitToast == null ? 0 : 1,
+                  duration: const Duration(milliseconds: 200),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+                    decoration: BoxDecoration(color: Colors.black.withAlpha(170), borderRadius: BorderRadius.circular(20)),
+                    child: Row(mainAxisSize: MainAxisSize.min, children: [
+                      Icon(_fitIcons[_fit], size: 16, color: MX.orange),
+                      const SizedBox(width: 6),
+                      Text(_fitToast ?? '', style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
+                    ]),
+                  ),
                 ),
               ),
             ),
           ),
-        ),
-        if (_settings.notice.trim().isNotEmpty && _error == null)
+        if (_settings.notice.trim().isNotEmpty && _error == null && !_isInteractiveEmbed)
           Positioned(
             left: 8,
             right: 8,
             bottom: 8,
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-              decoration: BoxDecoration(color: Colors.black.withAlpha(170), borderRadius: BorderRadius.circular(8)),
-              child: Text(_settings.notice.trim(), textAlign: TextAlign.center, style: const TextStyle(fontSize: 12.5)),
+            child: IgnorePointer(
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                decoration: BoxDecoration(color: Colors.black.withAlpha(170), borderRadius: BorderRadius.circular(8)),
+                child: Text(_settings.notice.trim(), textAlign: TextAlign.center, style: const TextStyle(fontSize: 12.5)),
+              ),
             ),
           ),
-        if (_match != null && _match!.isLive) Positioned(left: 10, top: 10, child: _scoreBug(_match!)),
+        if (_match != null && _match!.isLive)
+          Positioned(left: 10, top: 10, child: IgnorePointer(child: _scoreBug(_match!))),
         if (_error != null) _errorOverlay(),
-        if (_error == null && (_loading || _buffering))
-          const Center(child: CircularProgressIndicator(color: MX.orange)),
+        if (_error == null && (_loading || (_buffering && !_playing)))
+          const IgnorePointer(
+            child: Center(child: CircularProgressIndicator(color: MX.orange)),
+          ),
       ]),
     );
   }
@@ -1090,6 +1089,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   }
 
   Widget _errorOverlay() {
+    final isYouTube = _stream?.isYouTube ?? false;
     return Container(
       color: Colors.black87,
       padding: const EdgeInsets.all(20),
@@ -1098,34 +1098,39 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
         const SizedBox(height: 10),
         Text(_error!, textAlign: TextAlign.center, style: const TextStyle(fontSize: 15)),
         const SizedBox(height: 14),
-        if (_youtubeEmbedBlocked && _stream != null)
-          ElevatedButton.icon(
-            onPressed: () => launchUrl(Uri.parse(_stream!.url), mode: LaunchMode.externalApplication),
-            icon: const Icon(Icons.open_in_new_rounded, size: 18),
-            label: const Text('Fungua kwenye YouTube'),
-          )
-        else
-          ElevatedButton(
-            onPressed: () {
-              if (_needsSubscription) {
-                final state = _state;
-                Navigator.of(context).popUntil((r) => r.isFirst);
-                state.goToPayments();
-              } else {
-                _retries = 0;
-                _state.forgetStream(widget.channel.id); // pick up a link the admin just fixed
-                _load();
-              }
-            },
-            child: Text(_needsSubscription ? 'Lipia Kifurushi' : 'Jaribu Tena'),
-          ),
+        Wrap(
+          spacing: 10,
+          runSpacing: 8,
+          alignment: WrapAlignment.center,
+          children: [
+            ElevatedButton(
+              onPressed: () {
+                if (_needsSubscription) {
+                  final state = _state;
+                  Navigator.of(context).popUntil((r) => r.isFirst);
+                  state.goToPayments();
+                } else {
+                  _retries = 0;
+                  _state.forgetStream(widget.channel.id);
+                  _load();
+                }
+              },
+              child: Text(_needsSubscription ? 'Lipia Kifurushi' : 'Jaribu Tena'),
+            ),
+            if (isYouTube && _stream != null)
+              OutlinedButton.icon(
+                onPressed: () => launchUrl(Uri.parse(_stream!.url), mode: LaunchMode.externalApplication),
+                icon: const Icon(Icons.open_in_new_rounded, size: 18),
+                label: const Text('Fungua YouTube'),
+              ),
+          ],
+        ),
       ]),
     );
   }
 
   Widget _progressBar({bool overlay = false}) {
     final p = _progress();
-    final playing = _playing;
     final totalMs = p.total.inMilliseconds;
     final value = totalMs > 0 ? (p.pos.inMilliseconds / totalMs).clamp(0.0, 1.0) : 1.0;
 
@@ -1133,7 +1138,11 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       color: overlay ? Colors.transparent : const Color(0xFF0E0E10),
       padding: EdgeInsets.fromLTRB(6, overlay ? 0 : 4, 6, overlay ? 0 : 4),
       child: Row(children: [
-        IconButton(iconSize: 28, icon: Icon(playing ? Icons.pause_rounded : Icons.play_arrow_rounded), onPressed: _keep(_togglePlay)),
+        IconButton(
+          iconSize: 28,
+          icon: Icon(_playing ? Icons.pause_rounded : Icons.play_arrow_rounded),
+          onPressed: _keep(_togglePlay),
+        ),
         Expanded(
           child: SliderTheme(
             data: SliderTheme.of(context).copyWith(
@@ -1187,6 +1196,18 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
           ),
         );
     Widget sep() => Container(width: 1, height: 42, color: MX.border);
+    if (_isInteractiveEmbed) {
+      return Container(
+        color: const Color(0xFF0E0E10),
+        child: Row(children: [
+          item(Icons.refresh_rounded, 'Onyesha Upya', () => _open()),
+          sep(),
+          item(Icons.fullscreen_rounded, 'Skrini Nzima', () => _setFullscreen(true)),
+          sep(),
+          item(Icons.smart_display_rounded, _engineLabel(_engine), _chooseEngine),
+        ]),
+      );
+    }
     return Container(
       color: const Color(0xFF0E0E10),
       child: Row(children: [
@@ -1209,12 +1230,16 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
         _ => 'Auto',
       };
 
-  /// Switch engine for this channel right now (Settings keeps the default for all channels).
   void _chooseEngine() {
     final s = _stream;
     if (s == null) return;
     if (s.isYouTube || s.drm != null) {
-      showSnack(context, s.isYouTube ? 'Video za YouTube hucheza kwa player ya YouTube tu' : 'Kituo hiki kinacheza kwa ExoPlayer tu');
+      showSnack(
+        context,
+        s.isYouTube
+            ? 'Video za YouTube hucheza kwa player ya YouTube tu'
+            : 'Kituo hiki kinacheza kwa ExoPlayer tu',
+      );
       return;
     }
     showModalBottomSheet(
@@ -1230,12 +1255,13 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
           for (final e in PlayerEngines.all)
             ListTile(
               leading: Icon(_engine == e ? Icons.radio_button_checked : Icons.radio_button_off, color: MX.orange, size: 20),
-              title: Text(_engineLabel(e) == 'Rahisi' ? 'Player Rahisi' : _engineLabel(e),
-                  style: const TextStyle(fontSize: 14.5, fontWeight: FontWeight.w500)),
+              title: Text(
+                _engineLabel(e) == 'Rahisi' ? 'Player Rahisi' : _engineLabel(e),
+                style: const TextStyle(fontSize: 14.5, fontWeight: FontWeight.w500),
+              ),
               onTap: () {
                 Navigator.pop(ctx);
                 if (e == _engine) return;
-                // Put the picked engine first; keep the others as fallbacks.
                 _order = [e, ..._order.where((x) => x != e)];
                 _orderIdx = 0;
                 _retries = 0;
@@ -1264,7 +1290,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
           scrollDirection: Axis.horizontal,
           padding: const EdgeInsets.symmetric(horizontal: 16),
           itemCount: others.length,
-          separatorBuilder: (_, __) => const SizedBox(width: 10),
+          separatorBuilder: (_, _) => const SizedBox(width: 10),
           itemBuilder: (_, i) => SizedBox(
             width: 110,
             child: ChannelCard(

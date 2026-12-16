@@ -1,108 +1,74 @@
 /**
- * Keeps the fixtures table in sync with real football data (TheSportsDB):
- *  - live scores, minute and status, refreshed every minute
- *  - upcoming / recent fixtures, refreshed every 30 minutes
- *  - real club badges and league logos (served as URLs, the app caches the images)
+ * Keeps the fixtures table in sync with real-time football data:
+ *  1. Primary: ESPN public soccer scoreboard header API (free, no key, real-time live
+ *     scores, exact minutes, full daily schedules, real team & league logos).
+ *  2. Supplemental: TheSportsDB (adds Tanzania NBC Premier League & CAF when available).
  *
  * Manually set values are respected: `channel_id` is never overwritten once set,
- * so you can still link a match to a channel from the admin API.
+ * and manual fixtures (`source = 'manual'`) are never touched by sync.
  */
 const db = require('../db');
 const config = require('../config');
 
-const BASE = `https://www.thesportsdb.com/api/v1/json/${config.sports.apiKey}`;
-const SOURCE = 'sportsdb';
+const ESPN_HEADER = 'https://site.api.espn.com/apis/v2/scoreboard/header?sport=soccer';
+const SPORTSDB_BASE = `https://www.thesportsdb.com/api/v1/json/${config.sports.apiKey}`;
+const SOURCE_ESPN = 'espn';
+const SOURCE_SPORTSDB = 'sportsdb';
 
-// id = internal league id used by the app, ext = TheSportsDB league id.
-// Leagues without a known `ext` are looked up by name (`match`) in the provider's league list;
-// if the provider does not carry a competition it is simply skipped.
-const LEAGUES = [
+/**
+ * Curated league metadata (priority sort order + Swahili country labels + clean names).
+ * Any additional league returned by ESPN is also supported automatically with sort >= 50.
+ */
+const KNOWN_LEAGUES = {
+  'tza.1': { id: 'tpl', name: 'NBC Premier League', country: 'Tanzania', sort: 1 },
+  'caf.champions': { id: 'caf-cl', name: 'CAF Champions League', country: 'Afrika', sort: 2 },
+  'caf.confed': { id: 'caf-cc', name: 'CAF Confederation Cup', country: 'Afrika', sort: 3 },
+  'caf.nations': { id: 'afcon', name: 'Africa Cup of Nations', country: 'Afrika', sort: 4 },
+  'eng.1': { id: 'epl', name: 'Premier League', country: 'Uingereza', sort: 5 },
+  'uefa.champions': { id: 'ucl', name: 'UEFA Champions League', country: 'Ulaya', sort: 6 },
+  'uefa.europa': { id: 'uel', name: 'UEFA Europa League', country: 'Ulaya', sort: 7 },
+  'uefa.europa.conf': { id: 'uecl', name: 'UEFA Conference League', country: 'Ulaya', sort: 8 },
+  'esp.1': { id: 'laliga', name: 'La Liga', country: 'Hispania', sort: 9 },
+  'ita.1': { id: 'seriea', name: 'Serie A', country: 'Italia', sort: 10 },
+  'ger.1': { id: 'bundesliga', name: 'Bundesliga', country: 'Ujerumani', sort: 11 },
+  'fra.1': { id: 'ligue1', name: 'Ligue 1', country: 'Ufaransa', sort: 12 },
+  'eng.fa': { id: 'facup', name: 'FA Cup', country: 'Uingereza', sort: 13 },
+  'eng.league_cup': { id: 'carabao', name: 'Carabao Cup', country: 'Uingereza', sort: 14 },
+  'esp.copa_del_rey': { id: 'copadelrey', name: 'Copa del Rey', country: 'Hispania', sort: 15 },
+  'ita.coppa_italia': { id: 'coppaitalia', name: 'Coppa Italia', country: 'Italia', sort: 16 },
+  'ger.dfb_pokal': { id: 'dfbpokal', name: 'DFB-Pokal', country: 'Ujerumani', sort: 17 },
+  'fra.coupe_de_france': { id: 'coupedefrance', name: 'Coupe de France', country: 'Ufaransa', sort: 18 },
+  'fifa.world': { id: 'worldcup', name: 'FIFA World Cup', country: 'Kimataifa', sort: 19 },
+  'fifa.intercontinental_cup': { id: 'fifa-ic', name: 'FIFA Intercontinental Cup', country: 'Kimataifa', sort: 20 },
+  'fifa.friendly': { id: 'intl-friendly', name: 'Mechi za Kirafiki', country: 'Kimataifa', sort: 21 },
+  'ksa.1': { id: 'spl', name: 'Saudi Pro League', country: 'Saudi Arabia', sort: 22 },
+  'eng.2': { id: 'championship', name: 'EFL Championship', country: 'Uingereza', sort: 23 },
+  'ned.1': { id: 'eredivisie', name: 'Eredivisie', country: 'Uholanzi', sort: 24 },
+  'ned.cup': { id: 'knvb', name: 'KNVB Beker', country: 'Uholanzi', sort: 25 },
+  'por.1': { id: 'primeira', name: 'Primeira Liga', country: 'Ureno', sort: 26 },
+  'por.taca.portugal': { id: 'taca-por', name: 'Taça de Portugal', country: 'Ureno', sort: 27 },
+  'tur.1': { id: 'superlig', name: 'Süper Lig', country: 'Uturuki', sort: 28 },
+  'usa.1': { id: 'mls', name: 'MLS', country: 'Marekani', sort: 29 },
+  'uefa.wchampions': { id: 'uwcl', name: "UEFA Women's Champions League", country: 'Ulaya', sort: 30 },
+};
+
+// Supplemental TheSportsDB leagues (specifically for Tanzania NBC Premier League & CAF)
+const SPORTSDB_LEAGUES = [
   { id: 'tpl', match: /^(?!.*(women|youth|u-?\d\d)).*tanzania/i, name: 'NBC Premier League', country: 'Tanzania', sort: 1 },
   { id: 'caf-cl', match: /^(?!.*women)(caf champions league|african champions league)/i, name: 'CAF Champions League', country: 'Afrika', sort: 2 },
   { id: 'caf-cc', match: /^(?!.*women)caf confederation cup/i, name: 'CAF Confederation Cup', country: 'Afrika', sort: 3 },
   { id: 'caf-sc', ext: '5945', name: 'CAF Super Cup', country: 'Afrika', sort: 4 },
   { id: 'afcon', match: /^(?!.*(women|qualif|u-?\d\d))(caf )?(africa|african) cup of nations/i, name: 'Africa Cup of Nations', country: 'Afrika', sort: 5 },
-  { id: 'epl', ext: '4328', name: 'Premier League', country: 'Uingereza', sort: 6 },
-  { id: 'ucl', ext: '4480', name: 'UEFA Champions League', country: null, sort: 7 },
-  { id: 'laliga', ext: '4335', name: 'La Liga', country: 'Hispania', sort: 8 },
-  { id: 'seriea', ext: '4332', name: 'Serie A', country: 'Italia', sort: 9 },
-  { id: 'bundesliga', ext: '4331', name: 'Bundesliga', country: 'Ujerumani', sort: 10 },
-  { id: 'ligue1', ext: '4334', name: 'Ligue 1', country: 'Ufaransa', sort: 11 },
-  { id: 'uel', ext: '4481', name: 'UEFA Europa League', country: null, sort: 12 },
 ];
-// Reuse ids resolved on a previous run.
+
 for (const row of db.prepare('SELECT id, ext_id FROM leagues WHERE ext_id IS NOT NULL').all()) {
-  const l = LEAGUES.find((x) => x.id === row.id);
+  const l = SPORTSDB_LEAGUES.find((x) => x.id === row.id);
   if (l && !l.ext) l.ext = row.ext_id;
 }
-const byExt = new Map();
-const reindex = () => { byExt.clear(); LEAGUES.filter((l) => l.ext).forEach((l) => byExt.set(String(l.ext), l)); };
-reindex();
-
-const LIVE = new Set(['1H', '2H', 'HT', 'ET', 'BT', 'P', 'LIVE', 'INT', 'SUSP']);
-const FINISHED = new Set(['FT', 'AET', 'PEN', 'AOT', 'AWD', 'WO', 'MATCH FINISHED', 'FINISHED']);
-const DROPPED = new Set(['PST', 'CANC', 'ABD', 'POSTPONED', 'CANCELLED', 'CANCELED']);
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const log = (...a) => console.log('[sports]', ...a);
-
-async function getJson(path) {
-  const res = await fetch(`${BASE}/${path}`, { signal: AbortSignal.timeout(20000), headers: { Accept: 'application/json' } });
-  const text = await res.text();
-  if (!res.ok) {
-    throw Object.assign(new Error(`HTTP ${res.status}`), {
-      status: res.status,
-      retryAfterMs: (parseInt(res.headers.get('retry-after') || '45', 10) + 3) * 1000,
-    });
-  }
-  try { return JSON.parse(text); } catch { throw new Error(`bad response (${text.slice(0, 60)})`); }
-}
-
-function mapStatus(raw) {
-  const s = String(raw || '').trim().toUpperCase();
-  if (LIVE.has(s)) return 'live';
-  if (FINISHED.has(s)) return 'finished';
-  if (DROPPED.has(s)) return 'dropped';
-  return 'scheduled';
-}
-
-function minuteLabel(rawStatus, progress, status) {
-  if (status !== 'live') return null;
-  if (String(rawStatus).toUpperCase() === 'HT') return 'HT';
-  const p = String(progress ?? '').trim();
-  if (!p) return null;
-  return p.endsWith("'") ? p : `${p}'`;
-}
-
 const num = (v) => (v === null || v === undefined || v === '' ? null : Number.isFinite(+v) ? +v : null);
-
-/** Provider timestamps are UTC without a zone suffix. */
-function toIso(ev) {
-  const ts = ev.strTimestamp || (ev.dateEvent ? `${ev.dateEvent}T${ev.strTime || ev.strEventTime || '00:00:00'}` : null);
-  if (!ts) return null;
-  const d = new Date(/[zZ]|[+-]\d\d:?\d\d$/.test(ts) ? ts : `${ts}Z`);
-  return isNaN(d) ? null : d.toISOString();
-}
-
-function normalize(ev) {
-  const league = byExt.get(String(ev.idLeague));
-  const kickoff = toIso(ev);
-  if (!league || !kickoff || !ev.idEvent || !ev.strHomeTeam || !ev.strAwayTeam) return null;
-  const status = mapStatus(ev.strStatus);
-  return {
-    ext: String(ev.idEvent),
-    leagueId: league.id,
-    home: ev.strHomeTeam,
-    away: ev.strAwayTeam,
-    homeLogo: ev.strHomeTeamBadge || null,
-    awayLogo: ev.strAwayTeamBadge || null,
-    kickoff,
-    status,
-    homeScore: status === 'scheduled' ? null : num(ev.intHomeScore),
-    awayScore: status === 'scheduled' ? null : num(ev.intAwayScore),
-    minute: minuteLabel(ev.strStatus, ev.strProgress, status),
-  };
-}
 
 function defaultChannelId() {
   if (!config.sports.defaultChannelSlug) return null;
@@ -110,182 +76,370 @@ function defaultChannelId() {
 }
 
 const stmts = {
-  find: db.prepare('SELECT id FROM fixtures WHERE ext_id = ?'),
-  insert: db.prepare(`INSERT INTO fixtures (ext_id, source, league_id, home_team, home_logo, away_team, away_logo, kickoff_at,
-                      channel_id, status, home_score, away_score, minute) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`),
-  update: db.prepare(`UPDATE fixtures SET kickoff_at = ?, status = ?, home_score = ?, away_score = ?, minute = ?,
-                      home_logo = COALESCE(?, home_logo), away_logo = COALESCE(?, away_logo)
-                      WHERE ext_id = ? AND source = '${SOURCE}'`), // manual edits by an admin are never overwritten
+  upsertLeague: db.prepare(`
+    INSERT INTO leagues (id, name, country, logo_url, sort, ext_id)
+    VALUES (?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      name = excluded.name,
+      country = COALESCE(excluded.country, leagues.country),
+      logo_url = COALESCE(excluded.logo_url, leagues.logo_url),
+      sort = CASE WHEN excluded.sort < leagues.sort THEN excluded.sort ELSE leagues.sort END,
+      ext_id = COALESCE(excluded.ext_id, leagues.ext_id)
+  `),
+  findFixture: db.prepare('SELECT id, source FROM fixtures WHERE ext_id = ?'),
+  insertFixture: db.prepare(`
+    INSERT INTO fixtures (ext_id, source, league_id, home_team, home_short, home_logo, away_team, away_short, away_logo,
+                          kickoff_at, channel_id, status, home_score, away_score, minute)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `),
+  updateFixture: db.prepare(`
+    UPDATE fixtures
+       SET league_id = ?,
+           home_team = ?,
+           home_short = COALESCE(?, home_short),
+           home_logo = COALESCE(?, home_logo),
+           away_team = ?,
+           away_short = COALESCE(?, away_short),
+           away_logo = COALESCE(?, away_logo),
+           kickoff_at = ?,
+           status = ?,
+           home_score = ?,
+           away_score = ?,
+           minute = ?
+     WHERE ext_id = ? AND source != 'manual'
+  `),
   hidden: db.prepare('SELECT 1 FROM hidden_fixtures WHERE ext_id = ?'),
   remove: db.prepare('DELETE FROM fixtures WHERE ext_id = ?'),
 };
 
-/** Picks up leagues known only by name (Tanzania, CAF) the first time their matches appear in a feed. */
-function learn(ev) {
-  const id = String(ev.idLeague || '');
-  if (!id || byExt.has(id)) return;
-  const l = LEAGUES.find((x) => !x.ext && x.match && x.match.test(ev.strLeague || ''));
-  if (!l) return;
-  l.ext = id;
-  reindex();
-  ensureLeagues();
-  log(`found ${l.name} ("${ev.strLeague}", #${id})`);
-}
-
-function upsert(ev) {
-  learn(ev);
-  const f = normalize(ev);
-  if (!f) return null;
-  if (stmts.hidden.get(f.ext)) return null; // deleted by an admin
-  const exists = stmts.find.get(f.ext);
-  if (f.status === 'dropped') {
-    if (exists) stmts.remove.run(f.ext);
-    return null;
-  }
-  if (exists) {
-    stmts.update.run(f.kickoff, f.status, f.homeScore, f.awayScore, f.minute, f.homeLogo, f.awayLogo, f.ext);
-  } else {
-    stmts.insert.run(f.ext, SOURCE, f.leagueId, f.home, f.homeLogo, f.away, f.awayLogo, f.kickoff,
-      defaultChannelId(), f.status, f.homeScore, f.awayScore, f.minute);
-  }
-  return f;
-}
-
-function ensureLeagues() {
-  const ins = db.prepare(`INSERT INTO leagues (id, name, country, sort, ext_id) VALUES (?,?,?,?,?)
-                          ON CONFLICT(id) DO UPDATE SET sort = excluded.sort, ext_id = COALESCE(excluded.ext_id, leagues.ext_id)`);
-  db.transaction(() => LEAGUES.forEach((l) => ins.run(l.id, l.name, l.country, l.sort, l.ext ?? null)))();
-}
-
-/** Finds provider ids for leagues we only know by name (Tanzania, CAF). One request, result is stored. */
-async function resolveLeagues() {
-  const missing = LEAGUES.filter((l) => !l.ext && l.match);
-  if (!missing.length) return;
-  const data = await getJson('all_leagues.php');
-  const all = (data?.leagues || data?.countries || []).filter((x) => x.strSport === 'Soccer');
-  for (const l of missing) {
-    const hit = all.find((x) => l.match.test(x.strLeague || '') || l.match.test(x.strLeagueAlternate || ''));
-    if (hit) {
-      l.ext = String(hit.idLeague);
-      log(`found ${l.name}: "${hit.strLeague}" (#${l.ext})`);
-    } else {
-      log(`${l.name}: not in the provider's league list; it is added automatically once its matches appear in the live/fixture feed`);
-    }
-  }
-  reindex();
-  ensureLeagues();
-}
-
-/* ---------- Live scores (1 request) ---------- */
-async function syncLive() {
-  const data = await getJson('livescore.php?s=Soccer');
-  const rows = Array.isArray(data?.livescore) ? data.livescore : [];
-  const seen = new Set();
+function ensureKnownLeagues() {
   db.transaction(() => {
-    for (const ev of rows) {
-      const f = upsert(ev);
-      if (f) seen.add(f.ext);
+    for (const [slug, meta] of Object.entries(KNOWN_LEAGUES)) {
+      stmts.upsertLeague.run(meta.id, meta.name, meta.country, null, meta.sort, slug);
     }
-    // A match we think is live but the feed no longer lists, and that kicked off long ago, has ended.
-    const cutoff = new Date(Date.now() - 115 * 60000).toISOString();
-    const stale = db.prepare(`SELECT ext_id FROM fixtures WHERE source = ? AND status = 'live' AND kickoff_at < ?`).all(SOURCE, cutoff);
-    for (const { ext_id } of stale) {
-      if (!seen.has(ext_id)) db.prepare(`UPDATE fixtures SET status = 'finished', minute = NULL WHERE ext_id = ?`).run(ext_id);
+    for (const l of SPORTSDB_LEAGUES) {
+      stmts.upsertLeague.run(l.id, l.name, l.country, null, l.sort, l.ext ?? null);
     }
   })();
-  return seen.size;
 }
 
-/* ---------- Schedule, results and league logos (throttled, free key allows ~30 req/min) ---------- */
-async function syncSchedule() {
-  let count = 0;
-  const call = async (path, pick) => {
-    for (let attempt = 0; attempt < 3; attempt++) {
-      try {
-        const data = await getJson(path);
-        const list = pick(data);
-        if (Array.isArray(list)) db.transaction(() => list.forEach((ev) => { if (upsert(ev)) count++; }))();
-        await sleep(3200); // free key allows ~30 requests/minute, shared with the live poll
-        return data;
-      } catch (e) {
-        if (e.status === 429 && attempt < 2) { await sleep(e.retryAfterMs); continue; } // rate limited: wait as told, retry
-        log(`${path.split('?')[0]} failed: ${e.message}`);
-        break;
-      }
+function leagueIdFromSlug(slug) {
+  if (KNOWN_LEAGUES[slug]) return KNOWN_LEAGUES[slug].id;
+  return `espn-${String(slug || 'other').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')}`;
+}
+
+function mapEspnEvent(league, ev) {
+  const comps = Array.isArray(ev.competitors) ? ev.competitors : [];
+  const home = comps.find((c) => c.homeAway === 'home') || comps[0];
+  const away = comps.find((c) => c.homeAway === 'away') || comps[1];
+  if (!home || !away || !ev.id || !ev.date) return null;
+
+  const kickoffDate = new Date(ev.date);
+  if (isNaN(kickoffDate)) return null;
+
+  const typeName = String(ev.fullStatus?.type?.name || '').toUpperCase();
+  if (
+    typeName.includes('POSTPONED') ||
+    typeName.includes('CANCELED') ||
+    typeName.includes('CANCELLED') ||
+    typeName.includes('ABANDONED')
+  ) {
+    return { ext: `espn:${ev.id}`, dropped: true };
+  }
+
+  const state = String(ev.status || ev.fullStatus?.type?.state || 'pre').toLowerCase();
+  const status = state === 'in' ? 'live' : state === 'post' ? 'finished' : 'scheduled';
+
+  let minute = null;
+  if (status === 'live') {
+    if (typeName.includes('HALFTIME') || String(ev.summary || '').toUpperCase() === 'HT') {
+      minute = 'HT';
+    } else {
+      const rawClock = String(ev.fullStatus?.type?.shortDetail || ev.clock || ev.summary || '').trim();
+      minute = rawClock && rawClock.length <= 12 ? rawClock : 'LIVE';
     }
-    await sleep(3200);
-    return null;
+  } else if (status === 'finished') {
+    const shortDetail = String(ev.fullStatus?.type?.shortDetail || '').trim().toUpperCase();
+    if (shortDetail === 'AET' || shortDetail === 'PEN' || shortDetail === 'FT-P') {
+      minute = shortDetail;
+    }
+  }
+
+  const slug = String(league.slug || '').trim().toLowerCase();
+  const meta = KNOWN_LEAGUES[slug];
+  const leagueId = leagueIdFromSlug(slug);
+  const leagueName = meta?.name || String(league.name || league.shortName || slug || 'Football').trim();
+  const leagueCountry = meta?.country ?? null;
+  const leagueSort = meta?.sort ?? 50;
+  const leagueLogo = league.id ? `https://a.espncdn.com/i/leaguelogos/soccer/500/${league.id}.png` : null;
+
+  return {
+    ext: `espn:${ev.id}`,
+    dropped: false,
+    league: { id: leagueId, slug, name: leagueName, country: leagueCountry, logo: leagueLogo, sort: leagueSort },
+    home: String(home.displayName || home.name || '').trim(),
+    homeShort: home.abbreviation ? String(home.abbreviation).trim().slice(0, 6) : null,
+    homeLogo: home.logo || null,
+    away: String(away.displayName || away.name || '').trim(),
+    awayShort: away.abbreviation ? String(away.abbreviation).trim().slice(0, 6) : null,
+    awayLogo: away.logo || null,
+    kickoff: kickoffDate.toISOString(),
+    status,
+    homeScore: status === 'scheduled' ? null : num(home.score),
+    awayScore: status === 'scheduled' ? null : num(away.score),
+    minute,
   };
+}
 
-  // Tanzania / CAF competitions are found by name the first time (waits out rate limits like any other call)
-  if (LEAGUES.some((l) => !l.ext && l.match)) {
-    for (let attempt = 0; attempt < 3; attempt++) {
-      try { await resolveLeagues(); break; } catch (e) {
-        if (e.status === 429 && attempt < 2) { await sleep(e.retryAfterMs); continue; }
-        log(`league lookup failed: ${e.message}`);
-        break;
+function upsertNormalized(f, source) {
+  if (!f || stmts.hidden.get(f.ext)) return false;
+  const existing = stmts.findFixture.get(f.ext);
+  if (f.dropped) {
+    if (existing && existing.source !== 'manual') stmts.remove.run(f.ext);
+    return false;
+  }
+  if (f.league) {
+    stmts.upsertLeague.run(
+      f.league.id,
+      f.league.name,
+      f.league.country,
+      f.league.logo,
+      f.league.sort,
+      f.league.slug || null,
+    );
+  }
+  if (existing) {
+    if (existing.source === 'manual') return false;
+    stmts.updateFixture.run(
+      f.league.id,
+      f.home,
+      f.homeShort,
+      f.homeLogo,
+      f.away,
+      f.awayShort,
+      f.awayLogo,
+      f.kickoff,
+      f.status,
+      f.homeScore,
+      f.awayScore,
+      f.minute,
+      f.ext,
+    );
+  } else {
+    stmts.insertFixture.run(
+      f.ext,
+      source,
+      f.league.id,
+      f.home,
+      f.homeShort,
+      f.homeLogo,
+      f.away,
+      f.awayShort,
+      f.awayLogo,
+      f.kickoff,
+      defaultChannelId(),
+      f.status,
+      f.homeScore,
+      f.awayScore,
+      f.minute,
+    );
+  }
+  return true;
+}
+
+function ymdCompact(offsetDays) {
+  const sign = config.tzOffset.startsWith('-') ? -1 : 1;
+  const [h, m] = config.tzOffset.slice(1).split(':').map(Number);
+  const shifted = new Date(Date.now() + sign * (h * 60 + m) * 60000 + offsetDays * 86400000);
+  return shifted.toISOString().slice(0, 10).replace(/-/g, '');
+}
+
+async function fetchEspnDay(compactYmd) {
+  const res = await fetch(`${ESPN_HEADER}&dates=${compactYmd}`, {
+    signal: AbortSignal.timeout(15000),
+    headers: { Accept: 'application/json', 'User-Agent': 'MixMax/1.0' },
+  });
+  if (!res.ok) throw new Error(`ESPN HTTP ${res.status}`);
+  const data = await res.json();
+  const leagues = data?.sports?.[0]?.leagues;
+  return Array.isArray(leagues) ? leagues : [];
+}
+
+async function syncEspnDays(offsets) {
+  let upserted = 0;
+  let liveCount = 0;
+  const seenLive = new Set();
+
+  for (const offset of offsets) {
+    const compact = ymdCompact(offset);
+    try {
+      const leagues = await fetchEspnDay(compact);
+      db.transaction(() => {
+        for (const league of leagues) {
+          const events = Array.isArray(league.events) ? league.events : [];
+          for (const ev of events) {
+            const norm = mapEspnEvent(league, ev);
+            if (!norm) continue;
+            if (upsertNormalized(norm, SOURCE_ESPN)) {
+              upserted++;
+              if (norm.status === 'live') {
+                liveCount++;
+                seenLive.add(norm.ext);
+              }
+            }
+          }
+        }
+      })();
+    } catch (e) {
+      log(`espn ${compact} failed: ${e.message}`);
+    }
+  }
+
+  return { upserted, liveCount, seenLive };
+}
+
+/* ---------- Live sync (fast: yesterday + today + tomorrow to cover UTC/EAT boundary) ---------- */
+async function syncLive() {
+  const { upserted, liveCount, seenLive } = await syncEspnDays([-1, 0, 1]);
+
+  // Mark stale ESPN live fixtures that kicked off > 150 min ago and are no longer live.
+  const cutoff = new Date(Date.now() - 150 * 60000).toISOString();
+  db.transaction(() => {
+    const stale = db
+      .prepare(`SELECT ext_id FROM fixtures WHERE source = ? AND status = 'live' AND kickoff_at < ?`)
+      .all(SOURCE_ESPN, cutoff);
+    for (const { ext_id } of stale) {
+      if (!seenLive.has(ext_id)) {
+        db.prepare(`UPDATE fixtures SET status = 'finished', minute = NULL WHERE ext_id = ?`).run(ext_id);
       }
     }
-    await sleep(3200);
+  })();
+
+  return { upserted, liveCount };
+}
+
+/* ---------- Full multi-day schedule sync (yesterday + today + next 7 days) ---------- */
+async function syncSchedule() {
+  const { upserted, liveCount } = await syncEspnDays([-1, 0, 1, 2, 3, 4, 5, 6, 7]);
+
+  // Best-effort supplemental sync for Tanzania NBC Premier League from TheSportsDB
+  let sdbCount = 0;
+  try {
+    sdbCount = await syncSportsDbSupplemental();
+  } catch (e) {
+    log(`sportsdb supplemental skipped: ${e.message}`);
   }
 
-  // League logos
-  for (const l of LEAGUES.filter((x) => x.ext)) {
-    const data = await call(`lookupleague.php?id=${l.ext}`, () => null);
-    const badge = data?.leagues?.[0]?.strBadge;
-    if (badge) db.prepare('UPDATE leagues SET logo_url = ? WHERE id = ?').run(badge, l.id);
+  // Housekeeping: drop old finished matches (> 7 days old) and stale old sportsdb demo rows
+  const oldCutoff = new Date(Date.now() - 7 * 86400000).toISOString();
+  db.prepare(`DELETE FROM fixtures WHERE source IN (?, ?) AND status = 'finished' AND kickoff_at < ?`)
+    .run(SOURCE_ESPN, SOURCE_SPORTSDB, oldCutoff);
+
+  return upserted + sdbCount + (liveCount ? 0 : 0);
+}
+
+async function syncSportsDbSupplemental() {
+  const LIVE = new Set(['1H', '2H', 'HT', 'ET', 'BT', 'P', 'LIVE', 'INT', 'SUSP']);
+  const FINISHED = new Set(['FT', 'AET', 'PEN', 'AOT', 'AWD', 'WO', 'MATCH FINISHED', 'FINISHED']);
+  let count = 0;
+
+  // Only look up Tanzania Premier League if not yet resolved
+  const tpl = SPORTSDB_LEAGUES.find((l) => l.id === 'tpl');
+  if (tpl && !tpl.ext) {
+    const res = await fetch(`${SPORTSDB_BASE}/all_leagues.php`, { signal: AbortSignal.timeout(12000) });
+    if (res.ok) {
+      const data = await res.json();
+      const all = (data?.leagues || data?.countries || []).filter((x) => x.strSport === 'Soccer');
+      for (const l of SPORTSDB_LEAGUES.filter((x) => !x.ext && x.match)) {
+        const hit = all.find((x) => l.match.test(x.strLeague || '') || l.match.test(x.strLeagueAlternate || ''));
+        if (hit) {
+          l.ext = String(hit.idLeague);
+          stmts.upsertLeague.run(l.id, l.name, l.country, null, l.sort, l.ext);
+        }
+      }
+    }
+    await sleep(2000);
   }
-  // Upcoming and recent results per league
-  for (const l of LEAGUES.filter((x) => x.ext)) {
-    await call(`eventsnextleague.php?id=${l.ext}`, (d) => d?.events);
-    await call(`eventspastleague.php?id=${l.ext}`, (d) => d?.events);
+
+  for (const l of SPORTSDB_LEAGUES.filter((x) => x.ext)) {
+    const res = await fetch(`${SPORTSDB_BASE}/eventsnextleague.php?id=${l.ext}`, { signal: AbortSignal.timeout(12000) });
+    if (!res.ok) continue;
+    const data = await res.json();
+    const list = Array.isArray(data?.events) ? data.events : [];
+    db.transaction(() => {
+      for (const ev of list) {
+        const ts = ev.strTimestamp || (ev.dateEvent ? `${ev.dateEvent}T${ev.strTime || '00:00:00'}` : null);
+        if (!ts || !ev.idEvent || !ev.strHomeTeam || !ev.strAwayTeam) continue;
+        const d = new Date(/[zZ]|[+-]\d\d:?\d\d$/.test(ts) ? ts : `${ts}Z`);
+        if (isNaN(d)) continue;
+        const rawSt = String(ev.strStatus || '').trim().toUpperCase();
+        const status = LIVE.has(rawSt) ? 'live' : FINISHED.has(rawSt) ? 'finished' : 'scheduled';
+        const ok = upsertNormalized(
+          {
+            ext: `sdb:${ev.idEvent}`,
+            dropped: false,
+            league: { id: l.id, slug: l.ext, name: l.name, country: l.country, logo: null, sort: l.sort },
+            home: ev.strHomeTeam,
+            homeShort: null,
+            homeLogo: ev.strHomeTeamBadge || null,
+            away: ev.strAwayTeam,
+            awayShort: null,
+            awayLogo: ev.strAwayTeamBadge || null,
+            kickoff: d.toISOString(),
+            status,
+            homeScore: status === 'scheduled' ? null : num(ev.intHomeScore),
+            awayScore: status === 'scheduled' ? null : num(ev.intAwayScore),
+            minute: status === 'live' ? (rawSt === 'HT' ? 'HT' : ev.strProgress ? `${ev.strProgress}'` : 'LIVE') : null,
+          },
+          SOURCE_SPORTSDB,
+        );
+        if (ok) count++;
+      }
+    })();
+    await sleep(2000);
   }
-  // Everything scheduled over the next days (richer with a paid key)
-  for (let i = 0; i < 6; i++) {
-    const date = new Date(Date.now() + i * 86400000).toISOString().slice(0, 10);
-    await call(`eventsday.php?d=${date}&s=Soccer`, (d) => d?.events);
-  }
-  // Housekeeping: drop old results
-  db.prepare(`DELETE FROM fixtures WHERE source = ? AND status = 'finished' AND kickoff_at < ?`)
-    .run(SOURCE, new Date(Date.now() - 14 * 86400000).toISOString());
   return count;
 }
 
 function start() {
   if (!config.sports.enabled) return log('disabled (SPORTS_SYNC=off)');
-  ensureLeagues();
-  // Demo rows are only useful when there is no real data feed.
+  ensureKnownLeagues();
   db.prepare("DELETE FROM fixtures WHERE source = 'demo'").run();
-  log(`sync on (key ${config.sports.apiKey === '123' ? 'free test key: schedules are limited' : 'custom'})`);
+  log('sync on (ESPN live scoreboard + TheSportsDB supplemental)');
 
   let liveBusy = false;
-  let liveBlockedUntil = 0; // set when the provider rate-limits us; every request while blocked extends the block
   const liveTick = async () => {
-    if (liveBusy || Date.now() < liveBlockedUntil) return;
+    if (liveBusy) return;
     liveBusy = true;
     try {
-      const n = await syncLive();
-      if (n) log(`live: ${n} matches in our leagues`);
+      const { upserted, liveCount } = await syncLive();
+      log(`live tick: ${upserted} synced, ${liveCount} live now`);
     } catch (e) {
-      if (e.status === 429) {
-        liveBlockedUntil = Date.now() + (e.retryAfterMs || 60000) + 10000;
-        log(`live rate-limited, pausing ${Math.round((liveBlockedUntil - Date.now()) / 1000)}s`);
-      } else {
-        log('live failed:', e.message);
-      }
-    } finally { liveBusy = false; }
+      log('live failed:', e.message);
+    } finally {
+      liveBusy = false;
+    }
   };
+
   let schedBusy = false;
   const schedTick = async () => {
     if (schedBusy) return;
     schedBusy = true;
-    try { log(`schedule: ${await syncSchedule()} fixtures upserted`); } catch (e) { log('schedule failed:', e.message); } finally { schedBusy = false; }
+    try {
+      const n = await syncSchedule();
+      log(`schedule tick: ${n} fixtures synced across 9 days`);
+    } catch (e) {
+      log('schedule failed:', e.message);
+    } finally {
+      schedBusy = false;
+    }
   };
 
   liveTick();
-  setTimeout(schedTick, 5000);
-  setInterval(liveTick, Math.max(30, config.sports.liveIntervalSec) * 1000);
-  setInterval(schedTick, Math.max(10, config.sports.scheduleIntervalMin) * 60000);
+  setTimeout(schedTick, 2500);
+  const liveEverySec = Math.max(20, Math.min(config.sports.liveIntervalSec || 30, 45));
+  setInterval(liveTick, liveEverySec * 1000);
+  setInterval(schedTick, Math.max(10, config.sports.scheduleIntervalMin || 20) * 60000);
 }
 
-module.exports = { start, syncLive, syncSchedule, LEAGUES };
+module.exports = { start, syncLive, syncSchedule, KNOWN_LEAGUES };

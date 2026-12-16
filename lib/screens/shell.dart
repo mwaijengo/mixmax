@@ -7,6 +7,7 @@ import '../state/app_state.dart';
 import 'channels_screen.dart';
 import 'home_screen.dart';
 import 'malipo_screen.dart';
+import 'radio_screen.dart';
 import 'ratiba_screen.dart';
 import 'settings_screen.dart';
 
@@ -22,6 +23,7 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
   static const _items = [
     (Icons.home_rounded, Icons.home_outlined, 'Home'),
     (Icons.live_tv_rounded, Icons.live_tv_outlined, 'Channels'),
+    (Icons.radio_rounded, Icons.radio_outlined, 'Redio'),
     (Icons.calendar_month_rounded, Icons.calendar_month_outlined, 'Ratiba'),
     (Icons.payment_rounded, Icons.payment_outlined, 'Malipo'),
     (Icons.settings_rounded, Icons.settings_outlined, 'Settings'),
@@ -75,11 +77,18 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
           body: IndexedStack(index: index, children: const [
             HomeScreen(),
             ChannelsScreen(),
+            RadioScreen(),
             RatibaScreen(),
             MalipoScreen(),
             SettingsScreen(),
           ]),
-          bottomNavigationBar: _BottomBar(index: index, onTap: s.goToTab, items: _items),
+          bottomNavigationBar: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const RadioMiniPlayer(),
+              _BottomBar(index: index, onTap: s.goToTab, items: _items),
+            ],
+          ),
         ),
       ),
     );
@@ -110,14 +119,14 @@ class _BottomBar extends StatelessWidget {
                   onTap: () => onTap(i),
                   child: Stack(alignment: Alignment.center, children: [
                     Column(mainAxisAlignment: MainAxisAlignment.center, children: [
-                      Icon(i == index ? items[i].$1 : items[i].$2, size: 22, color: i == index ? MX.orange : MX.textDim),
+                      Icon(i == index ? items[i].$1 : items[i].$2, size: 21, color: i == index ? MX.orange : MX.textDim),
                       const SizedBox(height: 3),
                       Text(
                         items[i].$3,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(
-                          fontSize: 11,
+                          fontSize: 10.5,
                           fontWeight: i == index ? FontWeight.w600 : FontWeight.w400,
                           color: i == index ? MX.orange : MX.textDim,
                         ),

@@ -9,16 +9,34 @@ function openDb(dbPath) {
 }
 
 let db;
+let activeDbPath = config.dbPath;
+let isEphemeralDb = false;
 try {
   db = openDb(config.dbPath);
+  console.log('[db] opened persistent SQLite at', path.resolve(config.dbPath));
 } catch (err) {
   // Volume / path issues on Railway must not take the API down.
   const fallback = path.join('/tmp', 'mixmax.db');
-  console.error('[db] failed to open', config.dbPath, '-', err.message, '- falling back to', fallback);
+  activeDbPath = fallback;
+  isEphemeralDb = true;
+  console.error('[db] WARNING: failed to open', config.dbPath, '-', err.message, '- falling back to EPHEMERAL', fallback);
   db = openDb(fallback);
 }
+db.dbPath = activeDbPath;
+db.isEphemeral = isEphemeralDb;
 db.pragma('journal_mode = WAL');
+db.pragma('synchronous = FULL');
+db.pragma('busy_timeout = 5000');
 db.pragma('foreign_keys = ON');
+
+/** Flushes WAL frames into the main SQLite file so data survives restarts/redeploys. */
+db.flush = (mode = 'PASSIVE') => {
+  try {
+    db.pragma(`wal_checkpoint(${mode})`);
+  } catch (err) {
+    console.warn('[db] wal_checkpoint failed:', err.message);
+  }
+};
 
 db.exec(`
 CREATE TABLE IF NOT EXISTS users (
@@ -144,6 +162,34 @@ CREATE TABLE IF NOT EXISTS notifications (
 
 -- Synced matches an admin deleted: the sports sync must not bring them back.
 CREATE TABLE IF NOT EXISTS hidden_fixtures (ext_id TEXT PRIMARY KEY);
+
+-- Flash / promotional offers created by admin (free or discounted, limited quantity & expiry).
+CREATE TABLE IF NOT EXISTS offers (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  description TEXT,
+  duration_value INTEGER NOT NULL,
+  duration_unit TEXT NOT NULL,            -- hours | days | weeks | months
+  is_free INTEGER NOT NULL DEFAULT 1,
+  price INTEGER NOT NULL DEFAULT 0,
+  original_price INTEGER,
+  max_claims INTEGER NOT NULL DEFAULT 100,
+  claimed_count INTEGER NOT NULL DEFAULT 0,
+  expires_at TEXT NOT NULL,               -- ISO-8601 UTC
+  is_active INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_offers_active_exp ON offers(is_active, expires_at);
+
+CREATE TABLE IF NOT EXISTS offer_claims (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  offer_id INTEGER NOT NULL REFERENCES offers(id) ON DELETE CASCADE,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  payment_id INTEGER REFERENCES payments(id) ON DELETE SET NULL,
+  claimed_at TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE(offer_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS idx_offer_claims_user ON offer_claims(user_id, offer_id);
 `);
 
 /* ---------- Lightweight migrations (idempotent) ---------- */
@@ -167,11 +213,14 @@ addColumn('channels', 'user_agent', 'TEXT');
 addColumn('channels', 'extra_headers', 'TEXT');                          // more headers, one "Name: value" per line
 addColumn('channels', 'player_engine', "TEXT NOT NULL DEFAULT 'default'"); // default | exo | basic
 // Admin grants: where a subscription came from and the admin's note.
-addColumn('subscriptions', 'source', "TEXT NOT NULL DEFAULT 'payment'"); // payment | admin
+addColumn('subscriptions', 'source', "TEXT NOT NULL DEFAULT 'payment'"); // payment | admin | offer
 addColumn('subscriptions', 'note', 'TEXT');
-// Hidden plan used for admin grants of any length ("Zawadi" = gift). Not sold in the app (is_active = 0).
+addColumn('payments', 'offer_id', 'INTEGER');
+// Hidden plans used for admin grants ("Zawadi") and promo offers ("Ofa Maalum"). Not sold directly in plans list.
 db.prepare(`INSERT OR IGNORE INTO plans (id, name, price, duration_days, is_popular, is_active, sort)
             VALUES ('gift', 'Zawadi', 0, 1, 0, 0, 999)`).run();
+db.prepare(`INSERT OR IGNORE INTO plans (id, name, price, duration_days, is_popular, is_active, sort)
+            VALUES ('offer', 'Ofa Maalum', 0, 1, 0, 0, 998)`).run();
 db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_fixtures_ext ON fixtures(ext_id)');
 // Move channels from the old multi-link list to the single stream URL (prefer an "Auto" link).
 for (const ch of db.prepare("SELECT id, streams FROM channels WHERE stream_url IS NULL OR TRIM(stream_url) = ''").all()) {

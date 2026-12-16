@@ -127,4 +127,29 @@ function payment(row) {
   };
 }
 
-module.exports = { channel, stream, playerFor, banner, fixture, plan, payment, parseStreams };
+function offer(row) {
+  const maxClaims = Number(row.max_claims) || 0;
+  const claimedCount = Number(row.claimed_count) || 0;
+  const remaining = Math.max(0, maxClaims - claimedCount);
+  const expired = new Date(row.expires_at).getTime() <= Date.now();
+  const status = !row.is_active ? 'paused' : expired ? 'expired' : remaining <= 0 ? 'sold_out' : 'active';
+  return {
+    id: row.id,
+    name: row.name,
+    description: row.description || '',
+    durationValue: Number(row.duration_value),
+    durationUnit: row.duration_unit,
+    isFree: !!row.is_free,
+    price: Number(row.price) || 0,
+    originalPrice: row.original_price != null ? Number(row.original_price) : null,
+    maxClaims,
+    claimedCount,
+    remaining,
+    expiresAt: row.expires_at,
+    isActive: !!row.is_active,
+    status,
+    createdAt: row.created_at ? `${String(row.created_at).replace(' ', 'T')}Z` : null,
+  };
+}
+
+module.exports = { channel, stream, playerFor, banner, fixture, plan, payment, offer, parseStreams };
