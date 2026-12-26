@@ -46,7 +46,7 @@ r.patch('/me', requireUser, (req, res) => {
 
 /* ---------- Config ---------- */
 r.get('/config', (_req, res) => {
-  const rows = db.prepare("SELECT key, value FROM app_config WHERE key NOT IN ('player', 'payments')").all();
+  const rows = db.prepare("SELECT key, value FROM app_config WHERE key NOT IN ('player', 'payments', 'ui')").all();
   const out = {};
   for (const { key, value } of rows) {
     try { out[key] = JSON.parse(value); } catch { out[key] = value; }
@@ -54,6 +54,8 @@ r.get('/config', (_req, res) => {
   // Always complete, so the app never depends on values built into it.
   out.player = appSettings.get('player');
   out.about = appSettings.get('about');
+  out.ui = appSettings.get('ui');
+  out.magazineMode = !!out.ui.magazineMode;
   const pay = appSettings.get('payments');
   delete pay.provider; // server-side only
   out.payments = pay;

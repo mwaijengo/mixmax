@@ -6,6 +6,7 @@ import 'package:provider/provider.dart';
 import '../core/api.dart';
 import '../core/session.dart';
 import '../core/theme.dart';
+import '../widgets/app_mode_switch.dart';
 import '../widgets/ui.dart';
 
 class _Setting {
@@ -150,6 +151,8 @@ class _SettingsPageState extends State<SettingsPage> {
               : Constrained(
                   maxWidth: 720,
                   child: ListView(padding: const EdgeInsets.fromLTRB(16, 4, 16, 40), children: [
+                    const SectionLabel('App UI mode', trailing: Icon(Icons.swap_horiz_rounded, size: 20, color: C.dim)),
+                    const AppModeSwitchCard(),
                     for (final g in _groups) ...[
                       SectionLabel(g.title, trailing: Icon(g.icon, size: 20, color: C.dim)),
                       Panel(

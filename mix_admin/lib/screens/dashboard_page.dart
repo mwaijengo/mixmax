@@ -5,6 +5,7 @@ import '../core/api.dart';
 import '../core/format.dart';
 import '../core/session.dart';
 import '../core/theme.dart';
+import '../widgets/app_mode_switch.dart';
 import '../widgets/ui.dart';
 
 class DashboardPage extends StatefulWidget {
@@ -58,6 +59,10 @@ class _DashboardPageState extends State<DashboardPage> {
                   onRefresh: _load,
                   child: Constrained(
                     child: ListView(padding: const EdgeInsets.fromLTRB(16, 4, 16, 40), children: [
+                      AppModeSwitchCard(
+                        initialValue: s['magazineMode'] == true,
+                        onChanged: (v) => setState(() => s['magazineMode'] = v),
+                      ),
                       LayoutBuilder(builder: (ctx, c) {
                         final cols = c.maxWidth >= 720 ? 4 : 2;
                         const gap = 12.0;

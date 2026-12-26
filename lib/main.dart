@@ -1,10 +1,14 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
 import 'core/api.dart';
 import 'core/theme.dart';
+import 'core/wallpaper_service.dart';
 import 'screens/shell.dart';
+import 'screens/wallpaper_magazine_screen.dart';
 import 'state/app_state.dart';
 import 'state/radio_controller.dart';
 import 'widgets/common.dart';
@@ -20,17 +24,20 @@ void main() {
   ));
   final state = AppState(Api());
   final radio = RadioController();
+  final wallpaperFavs = WallpaperFavorites();
   runApp(
     MultiProvider(
       providers: [
         ChangeNotifierProvider.value(value: state),
         ChangeNotifierProvider.value(value: radio),
+        ChangeNotifierProvider.value(value: wallpaperFavs),
       ],
       child: const MixMaxApp(),
     ),
   );
   state.bootstrap();
   radio.init();
+  wallpaperFavs.init();
 }
 
 class MixMaxApp extends StatelessWidget {
@@ -49,16 +56,71 @@ class MixMaxApp extends StatelessWidget {
   }
 }
 
-/// Splash until the first load finishes, then the tab shell.
-class _Root extends StatelessWidget {
+/// Splash until the first load finishes, then switches live between the regular Channels UI
+/// and the Wallpapers Magazine UI whenever the admin flips the switch.
+class _Root extends StatefulWidget {
   const _Root();
+
+  @override
+  State<_Root> createState() => _RootState();
+}
+
+class _RootState extends State<_Root> with WidgetsBindingObserver {
+  Timer? _configSync;
+  bool _lastMagazineMode = false;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _configSync = Timer.periodic(const Duration(seconds: 30), (_) {
+      if (mounted) context.read<AppState>().refreshConfig();
+    });
+  }
+
+  @override
+  void dispose() {
+    _configSync?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && mounted) {
+      context.read<AppState>().refreshConfig();
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
     final s = context.watch<AppState>();
+    final magazineMode = s.isMagazineMode;
+    if (magazineMode != _lastMagazineMode) {
+      final switchedToMagazine = magazineMode;
+      _lastMagazineMode = magazineMode;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        if (switchedToMagazine) {
+          context.read<RadioController>().stop();
+        } else if (s.channels.isEmpty && !s.loading) {
+          s.refreshAll();
+        }
+        final nav = Navigator.of(context);
+        if (nav.canPop()) nav.popUntil((route) => route.isFirst);
+      });
+    }
+
     // Leave the splash once the first load finishes (success or empty home), or when we have channels.
-    final ready = !s.loading && (s.channels.isNotEmpty || s.error == null);
-    if (ready) return const Shell();
+    final ready = !s.loading && (s.channels.isNotEmpty || magazineMode || s.error == null);
+    if (ready) {
+      return AnimatedSwitcher(
+        duration: const Duration(milliseconds: 280),
+        child: magazineMode
+            ? const WallpaperMagazineShell(key: ValueKey('magazine-shell'))
+            : const Shell(key: ValueKey('channels-shell')),
+      );
+    }
     return Scaffold(
       body: Center(
         child: Column(mainAxisSize: MainAxisSize.min, children: [

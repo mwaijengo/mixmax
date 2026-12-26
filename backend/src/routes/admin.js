@@ -275,7 +275,7 @@ r.put('/settings/:section', (req, res) => {
 });
 
 /* App config: whatsapp, support phone, version, apk url, about, terms... */
-r.get('/config', (_req, res) => res.json(db.prepare("SELECT * FROM app_config WHERE key NOT IN ('player', 'payments', 'about')").all()));
+r.get('/config', (_req, res) => res.json(db.prepare("SELECT * FROM app_config WHERE key NOT IN ('player', 'payments', 'about', 'ui')").all()));
 r.put('/config', (req, res) => {
   const up = db.prepare('INSERT INTO app_config (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value');
   // player / payments are saved through /settings so they are validated.
@@ -412,6 +412,7 @@ r.get('/stats', (_req, res) => {
     liveMatches: n("SELECT COUNT(*) n FROM fixtures WHERE status = 'live'"),
     upcomingMatches: n("SELECT COUNT(*) n FROM fixtures WHERE status = 'scheduled' AND kickoff_at >= ?", now),
     notificationsSent: n('SELECT COUNT(*) n FROM notifications'),
+    magazineMode: !!appSettings.get('ui').magazineMode,
     series: days.map((d) => ({ date: d, signups: sMap[d] || 0, revenue: rMap[d] || 0 })),
   });
 });

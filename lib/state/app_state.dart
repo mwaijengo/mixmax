@@ -26,6 +26,9 @@ class AppState extends ChangeNotifier {
 
   // Catalogue
   RemoteConfig config = RemoteConfig(const {});
+  bool _configLoaded = false;
+  bool _cachedMagazineMode = false;
+  bool get isMagazineMode => _configLoaded ? config.magazineMode : _cachedMagazineMode;
   List<BannerItem> banners = [];
   List<Channel> featured = [];
   List<Channel> channels = [];
@@ -82,6 +85,7 @@ class AppState extends ChangeNotifier {
     quality = QualityPref.parse(_prefs.getString('quality'));
     playerEngine = PlayerEngines.parse(_prefs.getString('playerEngine'));
     videoFit = _prefs.getString('videoFit') ?? 'contain';
+    _cachedMagazineMode = _prefs.getBool('lastMagazineMode') ?? false;
     api.token = _prefs.getString('token');
     await refreshAll();
   }
@@ -166,6 +170,9 @@ class AppState extends ChangeNotifier {
 
   Future<void> _loadConfig() async {
     config = RemoteConfig(Map<String, dynamic>.from(await api.get('/config') as Map));
+    _configLoaded = true;
+    _cachedMagazineMode = config.magazineMode;
+    await _prefs.setBool('lastMagazineMode', _cachedMagazineMode);
   }
 
   Future<void> _loadCategories() async {
@@ -268,8 +275,11 @@ class AppState extends ChangeNotifier {
   /// Starts loading a channel's stream in the background (errors are handled when it's used).
   void prefetchStream(int channelId) => streamFor(channelId).ignore();
 
-  /// Drops cached streams, e.g. after "Jaribu Tena" so the newest link from the admin is used.
-  void forgetStream(int channelId) => _streamCache.remove(channelId);
+  /// Drops cached streams, e.g. after "Jaribu Tena" or expired tokens so the newest link/token is used.
+  void forgetStream(int channelId) {
+    _streamCache.remove(channelId);
+    EmbedApiResolver.clearAllCache();
+  }
 
   Future<(StreamInfo, PlayerSettings)> _fetchStream(int channelId) async {
     final res = await api.get('/channels/$channelId/stream') as Map<String, dynamic>;

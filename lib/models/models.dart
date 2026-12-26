@@ -458,6 +458,15 @@ class RemoteConfig {
   String get termsUrl => s('termsUrl');
   String get privacyUrl => s('privacyUrl');
 
+  /// When true (toggled from admin), the app displays the Wallpapers Magazine UI instead of Channels UI.
+  bool get magazineMode {
+    final ui = raw['ui'];
+    if (ui is Map && ui['magazineMode'] != null) {
+      return ui['magazineMode'] == true;
+    }
+    return raw['magazineMode'] == true;
+  }
+
   PlayerSettings get player => PlayerSettings.fromJson(raw['player']);
   AboutInfo get about => AboutInfo.fromConfig(this);
   PaymentSettings get payments => PaymentSettings.fromJson(raw['payments']);
@@ -531,10 +540,10 @@ class PlayerSettings {
     this.retryDelaySeconds = 2,
     this.startTimeoutSeconds = 15,
     this.liveStream = true,
-    this.minBufferMs = 25000,
-    this.maxBufferMs = 60000,
-    this.bufferForPlaybackMs = 500,
-    this.bufferForPlaybackAfterRebufferMs = 1500,
+    this.minBufferMs = 15000,
+    this.maxBufferMs = 30000,
+    this.bufferForPlaybackMs = 1500,
+    this.bufferForPlaybackAfterRebufferMs = 2500,
     this.mediumMaxHeight = 540,
     this.allowExternal = true,
     this.errorMessage = 'Kituo hakipatikani kwa sasa. Jaribu tena baadaye.',

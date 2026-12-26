@@ -19,10 +19,10 @@ const DEFAULTS = {
     retryDelaySeconds: 2,      // grows: 2s, 4s, 6s ...
     startTimeoutSeconds: 15,   // no picture within this time counts as a failure (then the next engine)
     liveStream: true,
-    minBufferMs: 25000,
-    maxBufferMs: 60000,
-    bufferForPlaybackMs: 500,
-    bufferForPlaybackAfterRebufferMs: 1500,
+    minBufferMs: 15000,
+    maxBufferMs: 30000,
+    bufferForPlaybackMs: 1500,
+    bufferForPlaybackAfterRebufferMs: 2500,
     mediumMaxHeight: 540,      // "Wastani" picks the best variant at or below this height
     allowExternal: true,       // users may choose VLC / MX Player in Settings
     errorMessage: 'Kituo hakipatikani kwa sasa. Jaribu tena baadaye.',
@@ -56,6 +56,11 @@ DEFAULTS.about = {
   sections: [],                // [{ title, body }]; body: paragraphs, "- " lines become bullets
   links: [],                   // [{ label, url, icon }]; url: https://, mailto:, tel:
   footer: '',                  // small text at the bottom, e.g. "© 2026 MixMax. Haki zote zimehifadhiwa."
+};
+
+// App UI mode: when magazineMode is true, users see the Wallpapers Magazine UI instead of Channels UI.
+DEFAULTS.ui = {
+  magazineMode: false,
 };
 
 const NUM_LIMITS = {
@@ -180,6 +185,7 @@ function save(section, input) {
   const merged = { ...read(section), ...clean(section, input) };
   db.prepare('INSERT INTO app_config (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
     .run(section, JSON.stringify(merged));
+  db.flush('TRUNCATE');
   return get(section);
 }
 
