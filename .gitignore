@@ -56,3 +56,6 @@ desktop.ini
 railway-variables.env
 
 /data/
+
+*-firebase-adminsdk-*.json
+firebase-service-account.json

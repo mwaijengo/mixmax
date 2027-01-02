@@ -62,6 +62,9 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   String? _error;
   bool _needsSubscription = false;
   int _retries = 0;
+  int _midStreamRefreshes = 0;
+  bool _hasStartedPlaying = false;
+  bool _userPaused = false;
 
   bool _locked = false;
   bool _controlsVisible = true;
@@ -124,7 +127,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   @override
   void didChangeAppLifecycleState(AppLifecycleState s) {
     if (s == AppLifecycleState.paused) _pause();
-    if (s == AppLifecycleState.resumed && !_loading && _error == null) _play();
+    if (s == AppLifecycleState.resumed && !_loading && _error == null && !_userPaused) _play();
   }
 
   String _initialQualityForPref(QualityPref pref) => switch (pref) {
@@ -155,6 +158,9 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       _selectedQuality = _initialQualityForPref(_state.quality);
       _qualities = const [];
       _retries = 0;
+      _midStreamRefreshes = 0;
+      _hasStartedPlaying = false;
+      _userPaused = false;
       _order = PlayerEngines.orderFor(stream, settings, _state.playerEngine);
       // On non-Android platforms where our Kotlin native player does not run,
       // skip straight to webview/basic if exo was chosen.
@@ -194,6 +200,8 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       _loading = true;
       _playing = false;
       _buffering = true;
+      _hasStartedPlaying = false;
+      _userPaused = false;
       _position = Duration.zero;
       _duration = Duration.zero;
       _aspect = 16 / 9;
@@ -261,7 +269,9 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     setState(() {
       _loading = false;
       _buffering = false;
+      _hasStartedPlaying = true;
       _retries = 0;
+      _midStreamRefreshes = 0;
     });
     _scheduleHide();
   }
@@ -274,18 +284,19 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     double? duration,
   }) {
     if (!mounted || session != _session) return;
-    final isNowPlaying = playing == true || (position != null && position > 0);
-    if (isNowPlaying && _loading) {
+    final advancedWhileActive = playing != false && buffering != true && position != null && position > 0;
+    final isNowPlaying = playing == true || advancedWhileActive;
+    if (isNowPlaying && (_loading || !_hasStartedPlaying)) {
       _started();
     }
     setState(() {
-      if (playing != null) _playing = playing;
-      if (isNowPlaying) _playing = true;
       if (isNowPlaying) {
+        _playing = true;
         _buffering = false;
         _loading = false;
-      } else if (buffering != null) {
-        _buffering = buffering;
+      } else {
+        if (playing != null) _playing = playing;
+        if (buffering != null) _buffering = buffering;
       }
       if (position != null && position.isFinite && position >= 0) {
         _position = Duration(milliseconds: (position * 1000).round());
@@ -325,9 +336,9 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     }
   }
 
-  void _onEngineError(int session, String message) {
+  void _onEngineError(int session, String message, {bool needsRefresh = false}) {
     if (!mounted || session != _session) return;
-    if (kDebugMode) debugPrint('MixMax Player ($_engine) error: $message');
+    if (kDebugMode) debugPrint('MixMax Player ($_engine) error (refresh=$needsRefresh): $message');
     if (_engine == 'youtube') {
       _startTimer?.cancel();
       _bufferSafetyTimer?.cancel();
@@ -339,7 +350,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       });
       return;
     }
-    _handleStreamError();
+    _handleStreamError(needsRefresh: needsRefresh);
   }
 
   void _onBasicEvent() {
@@ -347,7 +358,13 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     if (v == null || !mounted) return;
     if (v.value.hasError) {
       v.removeListener(_onBasicEvent);
-      _handleStreamError();
+      _handleStreamError(needsRefresh: _hasStartedPlaying);
+      return;
+    }
+    final isLive = _settings.liveStream || widget.channel.isLive;
+    if (isLive && _hasStartedPlaying && v.value.isCompleted && !_userPaused) {
+      v.removeListener(_onBasicEvent);
+      _handleStreamError(needsRefresh: true);
       return;
     }
     final changed = v.value.isBuffering != _buffering || v.value.isPlaying != _playing;
@@ -359,13 +376,72 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     }
   }
 
-  /// On failure, switches immediately to the next engine in `_order`. Once all engines
-  /// fail, retries up to `_settings.retries` with growing delays, then shows the error.
-  void _handleStreamError() {
+  /// Refreshes the stream URL/token from the backend without losing the currently working engine.
+  Future<void> _refreshAndReopenSameEngine(int expectedSession) async {
+    try {
+      _state.forgetStream(widget.channel.id);
+      final (stream, settings) = await _state.streamFor(widget.channel.id);
+      if (!mounted || expectedSession != _session) return;
+      _stream = stream;
+      _settings = settings;
+      _resolvedHeaders = mergePlaybackHeaders(
+        stream.url,
+        fromApi: stream.headers.isEmpty ? null : stream.headers,
+        fallbackUserAgent: settings.userAgent,
+      );
+      await _open();
+    } on ApiException catch (e) {
+      if (!mounted || expectedSession != _session) return;
+      if (e.needsSubscription) {
+        setState(() {
+          _loading = false;
+          _playing = false;
+          _buffering = false;
+          _needsSubscription = true;
+          _error = e.message;
+        });
+        return;
+      }
+      // Backend temporarily unreachable — retry opening the last known stream cleanly.
+      await _open();
+    } catch (_) {
+      if (mounted && expectedSession == _session) {
+        await _open();
+      }
+    }
+  }
+
+  /// On failure:
+  /// - If playback already succeeded on this engine (or a mid-stream token expired),
+  ///   first refresh the stream URL/token from the server and reconnect on the SAME engine.
+  /// - Otherwise switch immediately to the next engine in `_order`, then retry rounds with
+  ///   fresh stream URLs before showing an error.
+  void _handleStreamError({bool needsRefresh = false}) {
     if (!mounted) return;
     _startTimer?.cancel();
     _bufferSafetyTimer?.cancel();
     final st = _settings;
+
+    // Mid-stream failure or expired token: refresh stream URL and stay on the working engine first.
+    final maxMidRefreshes = (st.retries + 2).clamp(2, 6);
+    if ((_hasStartedPlaying || needsRefresh) && _midStreamRefreshes < maxMidRefreshes) {
+      _midStreamRefreshes++;
+      final session = ++_session;
+      _closeBasicPlayer();
+      setState(() {
+        _loading = true;
+        _playing = false;
+        _buffering = true;
+      });
+      final delayMs = (_midStreamRefreshes * 1000).clamp(800, 3500);
+      Future.delayed(Duration(milliseconds: delayMs), () {
+        if (mounted && session == _session) {
+          _refreshAndReopenSameEngine(session);
+        }
+      });
+      return;
+    }
+
     if (_orderIdx + 1 < _order.length) {
       _orderIdx++;
       _engine = _order[_orderIdx];
@@ -384,7 +460,9 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
         _buffering = true;
       });
       Future.delayed(Duration(seconds: _retries * st.retryDelaySeconds), () {
-        if (mounted && session == _session) _open();
+        if (mounted && session == _session) {
+          _refreshAndReopenSameEngine(session);
+        }
       });
       return;
     }
@@ -476,11 +554,13 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       return;
     }
     if (_loading || !_playing) {
+      _userPaused = false;
       _play();
       setState(() => _playing = true);
       _scheduleHide();
       return;
     }
+    _userPaused = true;
     _pause();
     setState(() => _playing = false);
     _scheduleHide();
@@ -617,6 +697,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
           headers: _resolvedHeaders,
           settings: _settings,
           initialQuality: _selectedQuality,
+          liveStream: _settings.liveStream || widget.channel.isLive,
           controller: _streamController,
           onState: ({playing, buffering, position, duration}) => _onPlaybackState(
             session,
@@ -628,7 +709,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
           onQualities: (items) => _onQualities(session, items),
           onQualityChanged: (q) => _onQualityChanged(session, q),
           onAspectRatio: (a) => _onAspectRatio(session, a),
-          onError: (msg) => _onEngineError(session, msg),
+          onError: (msg, {needsRefresh = false}) => _onEngineError(session, msg, needsRefresh: needsRefresh),
         );
       } else if (_v != null && _v!.value.isInitialized) {
         player = vp.VideoPlayer(_v!);

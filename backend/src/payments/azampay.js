@@ -9,7 +9,7 @@
  */
 const config = require('../config');
 
-const PROVIDER_CODES = { mpesa: 'Mpesa', airtel: 'Airtel', tigo: 'Tigo', halopesa: 'Halopesa' };
+const PROVIDER_CODES = { mpesa: 'Mpesa', airtel: 'Airtel', tigo: 'Tigo', yas: 'Tigo', halopesa: 'Halopesa' };
 
 let cachedToken = null;
 let tokenExpiry = 0;
@@ -36,6 +36,8 @@ module.exports = {
   async initiate({ reference, amount, phone, network }) {
     const c = config.payments.azampay;
     const token = await getToken();
+    const providerCode = PROVIDER_CODES[network];
+    if (!providerCode) throw new Error(`Unsupported AzamPay network: ${network}`);
     const res = await fetch(`${c.checkoutUrl}/azampay/mno/checkout`, {
       method: 'POST',
       headers: {
@@ -48,7 +50,7 @@ module.exports = {
         amount: String(amount),
         currency: 'TZS',
         externalId: reference,
-        provider: PROVIDER_CODES[network],
+        provider: providerCode,
       }),
     });
     const body = await res.json().catch(() => ({}));

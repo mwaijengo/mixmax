@@ -86,7 +86,7 @@ class _NotificationsPageState extends State<NotificationsPage> {
     if (!ok) return;
     setState(() => _sending = true);
     try {
-      await _api.post('/notifications', {
+      final res = await _api.post('/notifications', {
         'title': _title.text.trim(),
         'body': _body.text.trim(),
         'audience': _audiences[_audience],
@@ -94,7 +94,20 @@ class _NotificationsPageState extends State<NotificationsPage> {
       });
       _title.clear();
       _body.clear();
-      if (mounted) toast(context, 'Notification sent');
+      if (mounted) {
+        final push = res is Map ? res['push'] as Map? : null;
+        final configured = push?['configured'] == true;
+        final sent = (push?['sent'] as num?)?.toInt() ?? 0;
+        final mode = push?['mode']?.toString() ?? '';
+        final msg = !configured
+            ? 'Saved to inbox (Firebase push is not configured on the server yet).'
+            : mode == 'topic'
+                ? 'Notification pushed to all subscribed devices.'
+                : sent > 0
+                    ? 'Notification pushed to $sent device${sent == 1 ? '' : 's'}.'
+                    : 'Notification saved (no devices with push enabled matched yet).';
+        toast(context, msg, error: !configured);
+      }
       await _load();
     } on ApiError catch (e) {
       if (mounted) toast(context, e.message, error: true);
@@ -179,6 +192,8 @@ class _NotificationsPageState extends State<NotificationsPage> {
                                   Wrap(spacing: 6, runSpacing: 4, crossAxisAlignment: WrapCrossAlignment.center, children: [
                                     Pill(_audienceName(n), color: C.accent),
                                     Pill('${n['recipients']} users'),
+                                    if (((n['push_sent'] as num?)?.toInt() ?? 0) > 0)
+                                      Pill('${n['push_sent']} pushed', color: C.ok),
                                     if (n['channel_name'] != null) Pill('→ ${n['channel_name']}', color: C.ok),
                                     Text(Fmt.ago(n['created_at']), style: const TextStyle(color: C.dim, fontSize: 12)),
                                   ]),

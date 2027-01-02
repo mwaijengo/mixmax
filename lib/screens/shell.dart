@@ -7,6 +7,7 @@ import '../state/app_state.dart';
 import 'channels_screen.dart';
 import 'home_screen.dart';
 import 'malipo_screen.dart';
+import 'player_launcher.dart';
 import 'radio_screen.dart';
 import 'ratiba_screen.dart';
 import 'settings_screen.dart';
@@ -29,19 +30,67 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
     (Icons.settings_rounded, Icons.settings_outlined, 'Settings'),
   ];
 
+  late final AppState _app = context.read<AppState>();
+
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _app.push.pendingTap.addListener(_onPushTap);
+    _app.push.foregroundMessage.addListener(_onForegroundPush);
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) checkForUpdate(context);
+      if (!mounted) return;
+      checkForUpdate(context);
+      _onPushTap();
     });
   }
 
   @override
   void dispose() {
+    _app.push.pendingTap.removeListener(_onPushTap);
+    _app.push.foregroundMessage.removeListener(_onForegroundPush);
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
+  }
+
+  void _onPushTap() {
+    if (!mounted) return;
+    final ev = _app.push.takePendingTap();
+    if (ev == null) return;
+    final ch = _app.channelById(ev.channelId);
+    if (ch != null) {
+      openChannel(context, ch);
+    } else if (ev.title.isNotEmpty || ev.body.isNotEmpty) {
+      final text = ev.body.isEmpty ? ev.title : '${ev.title}: ${ev.body}';
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(SnackBar(content: Text(text), duration: const Duration(seconds: 5)));
+    }
+  }
+
+  void _onForegroundPush() {
+    if (!mounted) return;
+    final ev = _app.push.takeForegroundMessage();
+    if (ev == null) return;
+    final ch = _app.channelById(ev.channelId);
+    final text = ev.body.isEmpty ? ev.title : '${ev.title}\n${ev.body}';
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text(text, maxLines: 3, overflow: TextOverflow.ellipsis),
+          duration: const Duration(seconds: 6),
+          action: ch == null
+              ? null
+              : SnackBarAction(
+                  label: 'Tazama',
+                  textColor: MX.orange,
+                  onPressed: () {
+                    if (mounted) openChannel(context, ch);
+                  },
+                ),
+        ),
+      );
   }
 
   /// Subscription may have been activated while the app was in the background (late payment callback).

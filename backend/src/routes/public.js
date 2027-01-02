@@ -265,7 +265,17 @@ r.get('/leagues/:id/fixtures', (req, res) => {
   res.json({ league: leagueOut(league), fixtures: rows.map(S.fixture) });
 });
 
-/* ---------- Notifications (inbox) ---------- */
+/* ---------- Notifications (inbox) & FCM device token ---------- */
+r.post('/push/token', requireUser, (req, res) => {
+  const token = String(req.body?.token || '').trim();
+  if (token.length < 20 || token.length > 512) return res.status(400).json({ error: 'invalid_token' });
+  // One physical device token belongs to one user row (avoids duplicate pushes on reinstall/reset).
+  db.prepare('UPDATE users SET fcm_token = NULL WHERE fcm_token = ? AND id != ?').run(token, req.user.id);
+  db.prepare("UPDATE users SET fcm_token = ?, fcm_updated_at = datetime('now') WHERE id = ?").run(token, req.user.id);
+  db.flush('PASSIVE');
+  res.json({ ok: true });
+});
+
 r.get('/notifications', requireUser, (req, res) => {
   const subscribed = activeSubscription(req.user.id) ? 1 : 0;
   const rows = db.prepare(`SELECT * FROM notifications

@@ -55,6 +55,10 @@ class EmbedApiResolver {
     _cache.remove(parseInlineHeaders(rawUrl).url);
   }
 
+  static void clearAllCache() {
+    _cache.clear();
+  }
+
   static Future<EmbedApiResolved?> resolve(
     String rawUrl, {
     Map<String, String>? extraHeaders,

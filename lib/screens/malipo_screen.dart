@@ -21,6 +21,7 @@ class MalipoScreen extends StatefulWidget {
 class _MalipoScreenState extends State<MalipoScreen> {
   String? _planId;
   String? _network;
+  bool _manualNetworkPick = false;
   final _name = TextEditingController();
   final _phone = TextEditingController();
   bool _submitting = false;
@@ -42,8 +43,15 @@ class _MalipoScreenState extends State<MalipoScreen> {
     _name.text = s.user?.name ?? '';
     _phone.text = s.user?.localPhone ?? '';
     _network = _guessNetwork(_phone.text);
-    // Payment settings can change on the server at any time (networks, messages, on/off).
-    s.refreshConfig();
+    // Payment settings can change on the server at any time (networks, prefixes, messages, on/off).
+    s.refreshConfig().then((_) {
+      if (!mounted) return;
+      final ps = context.read<AppState>().config.payments;
+      final guessed = ps.networkFor(_phone.text);
+      final currentValid = _network != null && ps.networks.any((n) => n.id == _network);
+      final next = (!currentValid || !_manualNetworkPick) ? (guessed ?? (currentValid ? _network : null)) : _network;
+      if (next != _network) setState(() => _network = next);
+    });
   }
 
   PaymentSettings get _ps => context.read<AppState>().config.payments;
@@ -124,26 +132,35 @@ class _MalipoScreenState extends State<MalipoScreen> {
     if (_planId == null) return 'Chagua kifurushi';
     if (_network == null || !_ps.networks.any((n) => n.id == _network)) return 'Chagua mtandao wa malipo';
     if (_name.text.trim().length < 2) return 'Andika jina lako';
-    final digits = _phone.text.replaceAll(RegExp(r'\D'), '');
-    final ok = RegExp(r'^(0[67]\d{8}|255[67]\d{8}|[67]\d{8})$').hasMatch(digits);
-    if (!ok) return 'Namba ya simu si sahihi (mfano 0754123456)';
+    if (!_ps.isValidPhone(_phone.text)) return 'Namba ya simu si sahihi (mfano 0754123456)';
     return null;
   }
 
   Future<void> _pay() async {
     FocusScope.of(context).unfocus();
-    final err = _validate();
-    if (err != null) return showSnack(context, err);
     final s = context.read<AppState>();
     setState(() => _submitting = true);
     await s.refreshConfig();
     if (!mounted) return;
-    if (!_ps.enabled) {
+    final ps = _ps;
+    if (!ps.enabled) {
       setState(() => _submitting = false);
-      return showSnack(context, _ps.disabledMessage);
+      return showSnack(context, ps.disabledMessage);
     }
+    // Re-match network against latest server prefixes if current selection is missing or no longer enabled.
+    final guessed = ps.networkFor(_phone.text);
+    final currentValid = _network != null && ps.networks.any((n) => n.id == _network);
+    if (!currentValid || (!_manualNetworkPick && guessed != null)) {
+      _network = guessed ?? (currentValid ? _network : null);
+    }
+    final err = _validate();
+    if (err != null) {
+      setState(() => _submitting = false);
+      return showSnack(context, err);
+    }
+    final normalizedPhone = ps.normalizeLocalPhone(_phone.text);
     try {
-      final payment = await s.startPayment(planId: _planId!, network: _network!, phone: _phone.text, name: _name.text.trim());
+      final payment = await s.startPayment(planId: _planId!, network: _network!, phone: normalizedPhone, name: _name.text.trim());
       if (!mounted) return;
       final result = await showDialog<Payment>(
         context: context,
@@ -192,6 +209,11 @@ class _MalipoScreenState extends State<MalipoScreen> {
     if (_phone.text.isEmpty && (s.user?.phone ?? '').isNotEmpty) _phone.text = s.user!.localPhone;
     final ps = s.config.payments;
     final networks = ps.networks;
+    if (_network != null && !networks.any((n) => n.id == _network)) {
+      _network = ps.networkFor(_phone.text);
+    } else if (_network == null && _phone.text.isNotEmpty) {
+      _network = ps.networkFor(_phone.text);
+    }
     return SafeArea(
       bottom: false,
       child: ListView(padding: const EdgeInsets.only(bottom: 20), children: [
@@ -226,12 +248,17 @@ class _MalipoScreenState extends State<MalipoScreen> {
         _sectionTitle('Mitandao Inayokubaliwa'),
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: 14),
-          child: Row(key: _kNetworks, children: [
-            for (var i = 0; i < networks.length; i++) ...[
-              if (i > 0) const SizedBox(width: 8),
-              Expanded(child: NetworkTile(id: networks[i].id, label: networks[i].name, selected: _network == networks[i].id, onTap: () => setState(() => _network = networks[i].id))),
-            ],
-          ]),
+          child: KeyedSubtree(
+            key: _kNetworks,
+            child: NetworkSelector(
+              networks: networks,
+              selectedId: _network,
+              onSelect: (id) => setState(() {
+                _network = id;
+                _manualNetworkPick = true;
+              }),
+            ),
+          ),
         ),
         _sectionTitle('Taarifa za Malipo'),
         Padding(
@@ -242,7 +269,15 @@ class _MalipoScreenState extends State<MalipoScreen> {
             KeyedSubtree(
               key: _kPhone,
               child: _field(_phone, Icons.phone_outlined, 'Namba ya Malipo', 'Andika namba yenye fedha', TextInputType.phone,
-                  onChanged: (v) => setState(() => _network = _guessNetwork(v))),
+                  onChanged: (v) {
+                    final guessed = _ps.networkFor(v);
+                    setState(() {
+                      if (guessed != null) {
+                        _network = guessed;
+                        _manualNetworkPick = false;
+                      }
+                    });
+                  }),
             ),
             const SizedBox(height: 14),
             SizedBox(

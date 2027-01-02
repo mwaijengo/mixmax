@@ -112,43 +112,55 @@ class _ShellState extends State<Shell> {
     final page = KeyedSubtree(key: ValueKey(_id), child: _current.page(_go));
 
     if (wide) {
-      return Scaffold(
-        backgroundColor: C.bg,
-        body: Row(children: [
-          _Rail(selectedId: _id, onSelect: _go),
-          const VerticalDivider(width: 1, color: C.line),
-          Expanded(child: page),
-        ]),
+      return PopScope(
+        canPop: _id == 'dashboard',
+        onPopInvokedWithResult: (didPop, _) {
+          if (!didPop && _id != 'dashboard') _go('dashboard');
+        },
+        child: Scaffold(
+          backgroundColor: C.bg,
+          body: Row(children: [
+            _Rail(selectedId: _id, onSelect: _go),
+            const VerticalDivider(width: 1, color: C.line),
+            Expanded(child: page),
+          ]),
+        ),
       );
     }
 
     final inMore = _more.any((i) => i.id == _id);
     final bottomIndex = inMore ? 4 : _primary.indexWhere((i) => i.id == _id).clamp(0, 3);
 
-    return Scaffold(
-      backgroundColor: C.bg,
-      body: page,
-      bottomNavigationBar: NavigationBar(
-        selectedIndex: bottomIndex,
-        onDestinationSelected: (i) {
-          if (i == 4) {
-            _openMore();
-          } else {
-            _go(_primary[i].id);
-          }
-        },
-        destinations: [
-          for (final i in _primary) NavigationDestination(icon: Icon(i.icon), label: i.label),
-          NavigationDestination(
-            icon: Badge(
-              isLabelVisible: inMore,
-              backgroundColor: C.accent,
-              smallSize: 8,
-              child: const Icon(Icons.more_horiz_rounded),
+    return PopScope(
+      canPop: _id == 'dashboard',
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && _id != 'dashboard') _go('dashboard');
+      },
+      child: Scaffold(
+        backgroundColor: C.bg,
+        body: page,
+        bottomNavigationBar: NavigationBar(
+          selectedIndex: bottomIndex,
+          onDestinationSelected: (i) {
+            if (i == 4) {
+              _openMore();
+            } else {
+              _go(_primary[i].id);
+            }
+          },
+          destinations: [
+            for (final i in _primary) NavigationDestination(icon: Icon(i.icon), label: i.label),
+            NavigationDestination(
+              icon: Badge(
+                isLabelVisible: inMore,
+                backgroundColor: C.accent,
+                smallSize: 8,
+                child: const Icon(Icons.more_horiz_rounded),
+              ),
+              label: 'More',
             ),
-            label: 'More',
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }

@@ -11,6 +11,7 @@ const { grantPlan, grantTime, activeSubscription } = require('../services/subscr
 const S = require('../services/serializers');
 const { settle } = require('./payments');
 const appSettings = require('../services/appSettings');
+const fcm = require('../services/fcm');
 
 const r = express.Router();
 
@@ -412,6 +413,8 @@ r.get('/stats', (_req, res) => {
     liveMatches: n("SELECT COUNT(*) n FROM fixtures WHERE status = 'live'"),
     upcomingMatches: n("SELECT COUNT(*) n FROM fixtures WHERE status = 'scheduled' AND kickoff_at >= ?", now),
     notificationsSent: n('SELECT COUNT(*) n FROM notifications'),
+    pushTokens: n("SELECT COUNT(*) n FROM users WHERE fcm_token IS NOT NULL AND TRIM(fcm_token) != ''"),
+    pushConfigured: fcm.isConfigured(),
     magazineMode: !!appSettings.get('ui').magazineMode,
     series: days.map((d) => ({ date: d, signups: sMap[d] || 0, revenue: rMap[d] || 0 })),
   });
@@ -454,7 +457,7 @@ r.get('/notifications', (_req, res) => {
   res.json(rows.map((n) => ({ ...n, recipients: audienceCount(n.audience, n.user_id) })));
 });
 
-r.post('/notifications', (req, res) => {
+r.post('/notifications', async (req, res) => {
   const title = String(req.body?.title || '').trim().slice(0, 80);
   const body = String(req.body?.body || '').trim().slice(0, 500);
   const audience = String(req.body?.audience || 'all');
@@ -465,7 +468,20 @@ r.post('/notifications', (req, res) => {
   if (audience === 'user' && !db.prepare('SELECT 1 FROM users WHERE id = ?').get(userId)) return res.status(400).json({ error: 'Mtumiaji hajapatikana' });
   const info = db.prepare('INSERT INTO notifications (title, body, audience, user_id, channel_id) VALUES (?,?,?,?,?)')
     .run(title, body, audience, audience === 'user' ? userId : null, channelId);
-  res.status(201).json({ id: info.lastInsertRowid, recipients: audienceCount(audience, userId) });
+  db.flush('PASSIVE');
+  const push = await fcm.sendNotification({
+    id: info.lastInsertRowid,
+    title,
+    body,
+    audience,
+    userId: audience === 'user' ? userId : null,
+    channelId,
+  });
+  res.status(201).json({
+    id: info.lastInsertRowid,
+    recipients: audienceCount(audience, userId),
+    push,
+  });
 });
 
 r.delete('/notifications/:id', (req, res) => {

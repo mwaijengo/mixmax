@@ -7,20 +7,23 @@ import '../models/models.dart';
 import '../player/playback_http_headers.dart';
 import 'web_stream_player.dart';
 
-/// Android Media3 ExoPlayer surface backed by OkHttp + Texture (mirrors JamboPlus).
-/// Sends exact HTTP headers, caches segments without caching live manifests,
-/// and automatically retries on 403/404 or container format mismatches.
+typedef NativeErrorCallback = void Function(String message, {bool needsRefresh});
+
+/// Android Media3 ExoPlayer surface backed by OkHttp + Flutter SurfaceProducer.
+/// Sends exact HTTP headers with cookie persistence, bounded RAM buffering,
+/// automatic live recovery, and token-refresh signaling on mid-stream 401/403/410.
 class NativeStreamPlayer extends StatefulWidget {
   final StreamInfo stream;
   final Map<String, String> headers;
   final PlayerSettings settings;
   final String initialQuality;
+  final bool liveStream;
   final WebStreamController controller;
   final StreamStateCallback onState;
   final ValueChanged<List<String>> onQualities;
   final ValueChanged<String> onQualityChanged;
   final ValueChanged<double> onAspectRatio;
-  final ValueChanged<String> onError;
+  final NativeErrorCallback onError;
 
   const NativeStreamPlayer({
     super.key,
@@ -28,6 +31,7 @@ class NativeStreamPlayer extends StatefulWidget {
     required this.headers,
     required this.settings,
     required this.initialQuality,
+    this.liveStream = true,
     required this.controller,
     required this.onState,
     required this.onQualities,
@@ -52,7 +56,7 @@ class _NativeStreamPlayerState extends State<NativeStreamPlayer> {
   late ValueChanged<List<String>> _onQualities = widget.onQualities;
   late ValueChanged<String> _onQualityChanged = widget.onQualityChanged;
   late ValueChanged<double> _onAspectRatio = widget.onAspectRatio;
-  late ValueChanged<String> _onError = widget.onError;
+  late NativeErrorCallback _onError = widget.onError;
 
   @override
   void initState() {
@@ -100,6 +104,7 @@ class _NativeStreamPlayerState extends State<NativeStreamPlayer> {
         clearKey: clearKey,
         licenseUrl: licenseUrl,
         quality: widget.initialQuality,
+        liveStream: widget.liveStream,
         minBufferMs: widget.settings.minBufferMs,
         maxBufferMs: widget.settings.maxBufferMs,
         bufferForPlaybackMs: widget.settings.bufferForPlaybackMs,
@@ -125,6 +130,11 @@ class _NativeStreamPlayerState extends State<NativeStreamPlayer> {
   void _onEvent(dynamic raw) {
     if (_closed || raw is! Map) return;
     final event = Map<String, dynamic>.from(raw);
+    final eventTexId = (event['textureId'] as num?)?.toInt();
+    // Ignore late events emitted by a previously disposed player/channel.
+    if (eventTexId != null && _textureId != null && eventTexId != _textureId) {
+      return;
+    }
     switch (event['type']) {
       case 'state':
         _onState(
@@ -147,7 +157,10 @@ class _NativeStreamPlayerState extends State<NativeStreamPlayer> {
           _onAspectRatio(width / height);
         }
       case 'error':
-        _onError(event['message']?.toString() ?? 'Video haikuweza kuchezwa.');
+        _onError(
+          event['message']?.toString() ?? 'Video haikuweza kuchezwa.',
+          needsRefresh: event['needsRefresh'] == true,
+        );
     }
   }
 

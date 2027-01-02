@@ -291,22 +291,6 @@ class _OfferEditorSheetState extends State<_OfferEditorSheet> {
     ('weeks', 'Weeks'),
     ('months', 'Months'),
   ];
-  static const _durationPresets = [
-    (1, 'hours', '1 Hour'),
-    (6, 'hours', '6 Hours'),
-    (1, 'days', '1 Day'),
-    (3, 'days', '3 Days'),
-    (1, 'weeks', '1 Week'),
-    (1, 'months', '1 Month'),
-  ];
-  static const _qtyPresets = [30, 50, 100, 500, 1000];
-  static const _expiryPresets = [
-    (1, '1h'),
-    (6, '6h'),
-    (24, '24h'),
-    (72, '3d'),
-    (168, '7d'),
-  ];
 
   late final TextEditingController _name;
   late final TextEditingController _desc;
@@ -462,18 +446,6 @@ class _OfferEditorSheetState extends State<_OfferEditorSheet> {
               const SizedBox(height: 16),
               const Text('VIEWING PERIOD', style: TextStyle(color: C.dim, fontSize: 11.5, fontWeight: FontWeight.w700, letterSpacing: 0.7)),
               const SizedBox(height: 8),
-              Wrap(spacing: 8, runSpacing: 8, children: [
-                for (final (n, unit, label) in _durationPresets)
-                  ChoiceChip(
-                    label: Text(label),
-                    selected: _durationUnit == unit && _durationVal.text.trim() == '$n',
-                    onSelected: (_) => setState(() {
-                      _durationUnit = unit;
-                      _durationVal.text = '$n';
-                    }),
-                  ),
-              ]),
-              const SizedBox(height: 10),
               Row(children: [
                 SizedBox(
                   width: 96,
@@ -481,7 +453,6 @@ class _OfferEditorSheetState extends State<_OfferEditorSheet> {
                     controller: _durationVal,
                     keyboardType: TextInputType.number,
                     textAlign: TextAlign.center,
-                    onChanged: (_) => setState(() {}),
                     decoration: const InputDecoration(labelText: 'Time', isDense: true),
                   ),
                 ),
@@ -543,49 +514,28 @@ class _OfferEditorSheetState extends State<_OfferEditorSheet> {
               const SizedBox(height: 18),
               const Text('QUANTITY LIMIT (HOW MANY USERS)', style: TextStyle(color: C.dim, fontSize: 11.5, fontWeight: FontWeight.w700, letterSpacing: 0.7)),
               const SizedBox(height: 8),
-              Wrap(spacing: 8, runSpacing: 8, children: [
-                for (final q in _qtyPresets)
-                  ChoiceChip(
-                    label: Text('$q users'),
-                    selected: _maxClaims.text.trim() == '$q',
-                    onSelected: (_) => setState(() => _maxClaims.text = '$q'),
-                  ),
-              ]),
-              const SizedBox(height: 10),
               TextField(
                 controller: _maxClaims,
                 keyboardType: TextInputType.number,
-                onChanged: (_) => setState(() {}),
                 decoration: const InputDecoration(labelText: 'Exact quantity of offers', hintText: 'e.g. 30 or 1000'),
               ),
               const SizedBox(height: 18),
               const Text('OFFER EXPIRES AT', style: TextStyle(color: C.dim, fontSize: 11.5, fontWeight: FontWeight.w700, letterSpacing: 0.7)),
               const SizedBox(height: 8),
-              Wrap(spacing: 8, runSpacing: 8, children: [
-                for (final (hrs, label) in _expiryPresets)
-                  ActionChip(
-                    label: Text('In $label'),
-                    onPressed: () => setState(() => _expiresAt = DateTime.now().add(Duration(hours: hrs))),
-                  ),
-                ActionChip(
-                  avatar: const Icon(Icons.calendar_today_rounded, size: 15),
-                  label: const Text('Pick date/time'),
-                  onPressed: _pickCustomExpiry,
-                ),
-              ]),
-              const SizedBox(height: 8),
               Panel(
                 color: C.surface2,
-                padding: const EdgeInsets.all(12),
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
+                onTap: _pickCustomExpiry,
                 child: Row(children: [
-                  const Icon(Icons.timer_rounded, color: C.accent, size: 20),
-                  const SizedBox(width: 10),
+                  const Icon(Icons.calendar_today_rounded, color: C.accent, size: 19),
+                  const SizedBox(width: 12),
                   Expanded(
                     child: Text(
-                      'Expires: ${Fmt.dateTime(_expiresAt.toUtc().toIso8601String())}',
-                      style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+                      Fmt.dateTime(_expiresAt.toUtc().toIso8601String()),
+                      style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
                     ),
                   ),
+                  const Icon(Icons.edit_calendar_rounded, color: C.dim, size: 19),
                 ]),
               ),
               const SizedBox(height: 18),

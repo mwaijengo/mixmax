@@ -621,7 +621,11 @@ class PaymentSettings {
     final nets = <PayNetwork>[
       for (final n in (j['networks'] is List ? j['networks'] as List : const []))
         if (n is Map && n['enabled'] != false && n['id'] != null)
-          PayNetwork(n['id'].toString(), (n['name'] ?? n['id']).toString(), [for (final p in (n['prefixes'] as List? ?? const [])) p.toString()]),
+          PayNetwork(
+            n['id'].toString().trim().toLowerCase(),
+            (n['name'] ?? n['id']).toString().trim(),
+            _parsePrefixes(n['prefixes']),
+          ),
     ];
     return PaymentSettings(
       enabled: _bool(j['enabled'], true),
@@ -637,14 +641,72 @@ class PaymentSettings {
     );
   }
 
-  String? networkFor(String phone) {
-    final p = phone.replaceAll(RegExp(r'\D'), '');
-    final local = p.startsWith('255') ? '0${p.substring(3)}' : p;
-    if (local.length < 3) return null;
-    for (final n in networks) {
-      if (n.prefixes.contains(local.substring(0, 3))) return n.id;
+  static List<String> _parsePrefixes(dynamic raw) {
+    final items = raw is List ? raw : raw?.toString().split(RegExp(r'[\s,;|]+')) ?? const [];
+    final out = <String>[];
+    for (final item in items) {
+      var p = item.toString().replaceAll(RegExp(r'\D'), '');
+      if (p.isEmpty) continue;
+      if (p.startsWith('00255')) {
+        p = '0${p.substring(5)}';
+      } else if (p.startsWith('2550') && p.length >= 6) {
+        p = p.substring(3);
+      } else if (p.startsWith('255') && p.length >= 5) {
+        p = '0${p.substring(3)}';
+      } else if (!p.startsWith('0') && (p.length == 2 || p.length == 3)) {
+        p = '0$p';
+      }
+      if (RegExp(r'^0\d{2,3}$').hasMatch(p) && !out.contains(p)) out.add(p);
     }
-    return null;
+    return out;
+  }
+
+  /// Normalises partial or full Tanzanian phone input into local 0XXXXXXXXX form.
+  String normalizeLocalPhone(String phone) {
+    var p = phone.replaceAll(RegExp(r'\D'), '');
+    if (p.isEmpty) return '';
+    if (p.startsWith('00255')) {
+      p = '0${p.substring(5)}';
+    } else if (p.startsWith('2550')) {
+      p = p.substring(3);
+    } else if (p.startsWith('255')) {
+      p = '0${p.substring(3)}';
+    } else if (!p.startsWith('0')) {
+      if (p.startsWith('6') || p.startsWith('7')) {
+        p = '0$p';
+      } else if (p.length >= 2) {
+        final withZero = '0$p';
+        final matchesPrefix = networks.any((n) => n.prefixes.any((pre) => pre.isNotEmpty && withZero.startsWith(pre)));
+        if (matchesPrefix) p = withZero;
+      }
+    }
+    return p;
+  }
+
+  /// Returns true when the phone is a valid 10-digit Tanzanian mobile number
+  /// (standard 06/07 or matching any admin-configured network prefix).
+  bool isValidPhone(String phone) {
+    final local = normalizeLocalPhone(phone);
+    if (!RegExp(r'^0\d{9}$').hasMatch(local)) return false;
+    if (local.startsWith('06') || local.startsWith('07')) return true;
+    return networks.any((n) => n.prefixes.any((pre) => pre.isNotEmpty && local.startsWith(pre)));
+  }
+
+  /// Picks the network with the longest matching prefix (supports both 3-digit and 4-digit prefixes).
+  String? networkFor(String phone) {
+    final local = normalizeLocalPhone(phone);
+    if (local.length < 3) return null;
+    String? bestId;
+    var bestLen = 0;
+    for (final n in networks) {
+      for (final pre in n.prefixes) {
+        if (pre.isNotEmpty && local.startsWith(pre) && pre.length > bestLen) {
+          bestLen = pre.length;
+          bestId = n.id;
+        }
+      }
+    }
+    return bestId;
   }
 
   String nameOf(String id) => networks.where((n) => n.id == id).map((n) => n.name).firstOrNull ?? id;

@@ -5,6 +5,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../core/api.dart';
 import '../core/live_fixtures_feed.dart';
+import '../core/push_service.dart';
 import '../models/models.dart';
 import '../player/embed_api_resolver.dart';
 import '../player/playback_http_headers.dart';
@@ -16,8 +17,10 @@ class AppState extends ChangeNotifier {
   AppState(this.api);
 
   final Api api;
+  final PushService push = PushService();
   final LiveFixturesFeed _liveFeed = LiveFixturesFeed();
   late SharedPreferences _prefs;
+  String? _lastUploadedPushToken;
 
   // Session
   AppUser? user;
@@ -88,6 +91,26 @@ class AppState extends ChangeNotifier {
     _cachedMagazineMode = _prefs.getBool('lastMagazineMode') ?? false;
     api.token = _prefs.getString('token');
     await refreshAll();
+    push.init(onTokenChanged: (t) => _uploadPushToken(t)).ignore();
+  }
+
+  /// Registers this phone's FCM token with the backend so admin push notifications reach it.
+  Future<void> syncPushToken() async {
+    final tok = push.token ?? await push.refreshToken();
+    if (tok != null && tok.isNotEmpty) {
+      await _uploadPushToken(tok);
+    }
+  }
+
+  Future<void> _uploadPushToken(String token, {bool force = false}) async {
+    if (api.token == null || token.isEmpty) return;
+    if (!force && _lastUploadedPushToken == token) return;
+    try {
+      await api.post('/push/token', {'token': token});
+      _lastUploadedPushToken = token;
+    } catch (e) {
+      if (kDebugMode) debugPrint('push token upload failed: $e');
+    }
   }
 
   /// Reloads everything (used by splash, "Refresh App" and pull-to-refresh).
@@ -98,6 +121,9 @@ class AppState extends ChangeNotifier {
     try {
       await _ensureSession();
       await Future.wait([loadHome(), loadMe(), _loadConfig(), _loadCategories(), _loadPlans(), loadOffers()]);
+      if (push.token != null) {
+        _uploadPushToken(push.token!).ignore();
+      }
     } on ApiException catch (e) {
       error = e.message;
     } catch (e) {
@@ -152,8 +178,10 @@ class AppState extends ChangeNotifier {
       if (e.status == 401) {
         // Token invalid (e.g. server DB reset) -> start a new session.
         api.token = null;
+        _lastUploadedPushToken = null;
         await _prefs.remove('token');
         await _ensureSession();
+        if (push.token != null) _uploadPushToken(push.token!, force: true).ignore();
         return loadMe();
       }
       rethrow;

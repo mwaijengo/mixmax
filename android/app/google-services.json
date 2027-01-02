@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "337973536389",
+    "project_id": "mixmax-111eb",
+    "storage_bucket": "mixmax-111eb.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:337973536389:android:aa9368fd3337c107b66bec",
+        "android_client_info": {
+          "package_name": "com.mixmax"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyCqsWs3fpwtMu2nvowIN_5cXB-Y2Z3NdcU"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

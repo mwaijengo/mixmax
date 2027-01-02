@@ -319,12 +319,15 @@ class NetworkTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final Widget label = switch (id) {
+    final lowerLabel = (label ?? '').toLowerCase();
+    final Widget wordmark = switch (id) {
       'mpesa' => _word([('m-', const Color(0xFFE60000)), ('pesa', const Color(0xFFE60000))], icon: Icons.phone_android, iconColor: const Color(0xFF4CAF50)),
       'airtel' => _word([('airtel', const Color(0xFFE40000))], sub: 'money'),
-      'tigo' => _word([('tigo', const Color(0xFF00377B)), (' pesa', const Color(0xFFF5B400))]),
+      'tigo' || 'yas' => lowerLabel.contains('tigo')
+          ? _word([('tigo', const Color(0xFF00377B)), (' pesa', const Color(0xFFF5B400))])
+          : _word([('Mixx', const Color(0xFF00377B))], sub: 'by Yas', subColor: const Color(0xFFF5B400)),
       'halopesa' => _word([('halo', const Color(0xFF1B3A8C)), ('pesa', const Color(0xFFF39200))]),
-      _ => _word([(this.label ?? names[id] ?? id, const Color(0xFF222222))]),
+      _ => _word([(label ?? names[id] ?? id, const Color(0xFF222222))]),
     };
     return GestureDetector(
       onTap: onTap,
@@ -339,14 +342,14 @@ class NetworkTile extends StatelessWidget {
           boxShadow: selected ? [BoxShadow(color: MX.orange.withAlpha(110), blurRadius: 10)] : null,
         ),
         child: Stack(children: [
-          Center(child: FittedBox(fit: BoxFit.scaleDown, child: label)),
+          Center(child: FittedBox(fit: BoxFit.scaleDown, child: wordmark)),
           if (selected) const Positioned(right: 0, top: 2, child: Icon(Icons.check_circle, color: MX.orange, size: 14)),
         ]),
       ),
     );
   }
 
-  Widget _word(List<(String, Color)> parts, {String? sub, IconData? icon, Color? iconColor}) {
+  Widget _word(List<(String, Color)> parts, {String? sub, Color? subColor, IconData? icon, Color? iconColor}) {
     return Column(mainAxisSize: MainAxisSize.min, children: [
       if (icon != null) Icon(icon, color: iconColor, size: 14),
       RichText(
@@ -354,8 +357,63 @@ class NetworkTile extends StatelessWidget {
           children: [for (final p in parts) TextSpan(text: p.$1, style: TextStyle(color: p.$2, fontSize: 15, fontWeight: FontWeight.w800))],
         ),
       ),
-      if (sub != null) Text(sub, style: const TextStyle(color: Color(0xFFE40000), fontSize: 9.5, fontWeight: FontWeight.w600, height: 0.9)),
+      if (sub != null) Text(sub, style: TextStyle(color: subColor ?? const Color(0xFFE40000), fontSize: 9.5, fontWeight: FontWeight.w700, height: 0.95)),
     ]);
+  }
+}
+
+/// Renders enabled payment networks in a single row (up to 4) or wraps cleanly into rows if more are added.
+class NetworkSelector extends StatelessWidget {
+  const NetworkSelector({
+    super.key,
+    required this.networks,
+    required this.selectedId,
+    required this.onSelect,
+    this.spacing = 8,
+  });
+
+  final List<PayNetwork> networks;
+  final String? selectedId;
+  final ValueChanged<String> onSelect;
+  final double spacing;
+
+  @override
+  Widget build(BuildContext context) {
+    if (networks.length <= 4) {
+      return Row(children: [
+        for (var i = 0; i < networks.length; i++) ...[
+          if (i > 0) SizedBox(width: spacing),
+          Expanded(
+            child: NetworkTile(
+              id: networks[i].id,
+              label: networks[i].name,
+              selected: selectedId == networks[i].id,
+              onTap: () => onSelect(networks[i].id),
+            ),
+          ),
+        ],
+      ]);
+    }
+    return LayoutBuilder(builder: (_, c) {
+      const cols = 3;
+      final tileW = (c.maxWidth - spacing * (cols - 1)) / cols;
+      return Wrap(
+        spacing: spacing,
+        runSpacing: spacing,
+        children: [
+          for (final n in networks)
+            SizedBox(
+              width: tileW,
+              child: NetworkTile(
+                id: n.id,
+                label: n.name,
+                selected: selectedId == n.id,
+                onTap: () => onSelect(n.id),
+              ),
+            ),
+        ],
+      );
+    });
   }
 }
 

@@ -216,6 +216,12 @@ addColumn('channels', 'player_engine', "TEXT NOT NULL DEFAULT 'default'"); // de
 addColumn('subscriptions', 'source', "TEXT NOT NULL DEFAULT 'payment'"); // payment | admin | offer
 addColumn('subscriptions', 'note', 'TEXT');
 addColumn('payments', 'offer_id', 'INTEGER');
+// Firebase Cloud Messaging device token per user + push delivery counts on notifications.
+addColumn('users', 'fcm_token', 'TEXT');
+addColumn('users', 'fcm_updated_at', 'TEXT');
+addColumn('notifications', 'push_sent', 'INTEGER NOT NULL DEFAULT 0');
+addColumn('notifications', 'push_failed', 'INTEGER NOT NULL DEFAULT 0');
+db.exec('CREATE INDEX IF NOT EXISTS idx_users_fcm_token ON users(fcm_token)');
 // Hidden plans used for admin grants ("Zawadi") and promo offers ("Ofa Maalum"). Not sold directly in plans list.
 db.prepare(`INSERT OR IGNORE INTO plans (id, name, price, duration_days, is_popular, is_active, sort)
             VALUES ('gift', 'Zawadi', 0, 1, 0, 0, 999)`).run();

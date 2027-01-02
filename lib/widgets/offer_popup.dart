@@ -61,6 +61,7 @@ class _OfferPopupDialogState extends State<OfferPopupDialog> with SingleTickerPr
 
   // Paid offer fields
   String? _network;
+  bool _manualNetworkPick = false;
   final _nameCtrl = TextEditingController();
   final _phoneCtrl = TextEditingController();
   Payment? _pendingPayment;
@@ -77,6 +78,17 @@ class _OfferPopupDialogState extends State<OfferPopupDialog> with SingleTickerPr
     _nameCtrl.text = s.user?.name ?? '';
     _phoneCtrl.text = s.user?.localPhone ?? '';
     _network = s.config.payments.networkFor(_phoneCtrl.text) ?? s.config.payments.networks.firstOrNull?.id;
+    // Fetch latest payment networks/prefixes immediately so admin updates apply right away.
+    s.refreshConfig().then((_) {
+      if (!mounted) return;
+      final ps = context.read<AppState>().config.payments;
+      final guessed = ps.networkFor(_phoneCtrl.text);
+      final currentValid = _network != null && ps.networks.any((n) => n.id == _network);
+      final next = (!currentValid || !_manualNetworkPick)
+          ? (guessed ?? (currentValid ? _network : ps.networks.firstOrNull?.id))
+          : _network;
+      if (next != _network) setState(() => _network = next);
+    });
 
     // 1-second live countdown tick
     _tickTimer = Timer.periodic(const Duration(seconds: 1), (_) {
@@ -155,19 +167,9 @@ class _OfferPopupDialogState extends State<OfferPopupDialog> with SingleTickerPr
   Future<void> _submitPaidOffer(Offer offer) async {
     FocusScope.of(context).unfocus();
     final s = context.read<AppState>();
-    final ps = s.config.payments;
 
-    if (_network == null || !ps.networks.any((n) => n.id == _network)) {
-      setState(() => _errorMsg = 'Chagua mtandao wa malipo');
-      return;
-    }
     if (_nameCtrl.text.trim().length < 2) {
       setState(() => _errorMsg = 'Andika jina lako');
-      return;
-    }
-    final digits = _phoneCtrl.text.replaceAll(RegExp(r'\D'), '');
-    if (!RegExp(r'^(0[67]\d{8}|255[67]\d{8}|[67]\d{8})$').hasMatch(digits)) {
-      setState(() => _errorMsg = 'Namba ya simu si sahihi (mfano 0754123456)');
       return;
     }
 
@@ -178,10 +180,31 @@ class _OfferPopupDialogState extends State<OfferPopupDialog> with SingleTickerPr
 
     await s.refreshConfig();
     if (!mounted) return;
-    if (!s.config.payments.enabled) {
+    final ps = s.config.payments;
+    if (!ps.enabled) {
       setState(() {
         _submitting = false;
-        _errorMsg = s.config.payments.disabledMessage;
+        _errorMsg = ps.disabledMessage;
+      });
+      return;
+    }
+
+    final guessed = ps.networkFor(_phoneCtrl.text);
+    final currentValid = _network != null && ps.networks.any((n) => n.id == _network);
+    if (!currentValid || (!_manualNetworkPick && guessed != null)) {
+      _network = guessed ?? (currentValid ? _network : null);
+    }
+    if (_network == null || !ps.networks.any((n) => n.id == _network)) {
+      setState(() {
+        _submitting = false;
+        _errorMsg = 'Chagua mtandao wa malipo';
+      });
+      return;
+    }
+    if (!ps.isValidPhone(_phoneCtrl.text)) {
+      setState(() {
+        _submitting = false;
+        _errorMsg = 'Namba ya simu si sahihi (mfano 0754123456)';
       });
       return;
     }
@@ -190,7 +213,7 @@ class _OfferPopupDialogState extends State<OfferPopupDialog> with SingleTickerPr
       final payment = await s.startOfferPayment(
         offer.id,
         network: _network!,
-        phone: _phoneCtrl.text.trim(),
+        phone: ps.normalizeLocalPhone(_phoneCtrl.text),
         name: _nameCtrl.text.trim(),
       );
       if (!mounted) return;
@@ -806,20 +829,14 @@ class _OfferPopupDialogState extends State<OfferPopupDialog> with SingleTickerPr
         const SizedBox(height: 14),
         const Text('Chagua Mtandao', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: MX.textDim)),
         const SizedBox(height: 8),
-        Row(
-          children: [
-            for (var i = 0; i < networks.length; i++) ...[
-              if (i > 0) const SizedBox(width: 6),
-              Expanded(
-                child: NetworkTile(
-                  id: networks[i].id,
-                  label: networks[i].name,
-                  selected: _network == networks[i].id,
-                  onTap: () => setState(() => _network = networks[i].id),
-                ),
-              ),
-            ],
-          ],
+        NetworkSelector(
+          networks: networks,
+          selectedId: _network,
+          spacing: 6,
+          onSelect: (id) => setState(() {
+            _network = id;
+            _manualNetworkPick = true;
+          }),
         ),
         const SizedBox(height: 12),
         TextField(
@@ -844,7 +861,10 @@ class _OfferPopupDialogState extends State<OfferPopupDialog> with SingleTickerPr
           onChanged: (v) {
             final guessed = ps.networkFor(v);
             if (guessed != null && guessed != _network) {
-              setState(() => _network = guessed);
+              setState(() {
+                _network = guessed;
+                _manualNetworkPick = false;
+              });
             }
           },
           style: const TextStyle(fontSize: 14),

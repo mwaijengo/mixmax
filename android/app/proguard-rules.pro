@@ -19,3 +19,7 @@
 -keepclassmembers class * {
     @android.webkit.JavascriptInterface <methods>;
 }
+
+# Firebase Cloud Messaging + MixMax push bridge
+-keep class com.mixmax.push.** { *; }
+-keep class com.google.firebase.messaging.** { *; }

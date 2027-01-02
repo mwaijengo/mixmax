@@ -4,9 +4,9 @@ import android.content.Context
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Base64
 import android.util.Log
-import android.view.Surface
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
@@ -42,9 +42,17 @@ import org.json.JSONObject
 import java.net.URLDecoder
 
 /**
- * Texture-backed ExoPlayer matching JamboPlus.
- * Real HTTP headers go out via OkHttp with smart segment caching,
- * automatic 403/404 header retry, HLS <-> Progressive fallback, and ClearKey/Widevine DRM.
+ * Impeller-safe Texture-backed Media3 ExoPlayer.
+ *
+ * Designed for continuous live TV playback over mobile networks:
+ * - Uses Flutter's `SurfaceProducer` with lifecycle callbacks so Impeller/Vulkan surface
+ *   recreation never crashes MediaCodec.
+ * - Uses bounded RAM buffering (`DefaultLoadControl`) without disk `SimpleCache` on live
+ *   streams, preventing OOM crashes, stale live manifests, and cyclic segment freezes.
+ * - Automatically recovers from live window drift, `PlaylistStuckException`, server EOF
+ *   (`STATE_ENDED`), transient 404/5xx/IO drops, decoder glitches, and silent stalls.
+ * - Flags mid-stream HTTP 401/403/410 with `needsRefresh=true` so Flutter fetches a fresh
+ *   stream token/URL cleanly instead of retrying an expired link.
  */
 @OptIn(UnstableApi::class)
 class NativeStreamPlayer(
@@ -60,11 +68,17 @@ class NativeStreamPlayer(
     private var eventSink: EventChannel.EventSink? = null
     private var exoPlayer: ExoPlayer? = null
     private var trackSelector: DefaultTrackSelector? = null
-    private var textureEntry: TextureRegistry.SurfaceTextureEntry? = null
-    private var surface: Surface? = null
+    private var surfaceProducer: TextureRegistry.SurfaceProducer? = null
     private var activeTextureId: Long = -1
     private var session = 0
     private var recoveries = 0
+    private var recoveryPending = false
+    private var hasStartedPlayback = false
+    private var liveStreamHint = true
+    private var lastPositionMs = C.TIME_UNSET
+    private var lastProgressAtMs = 0L
+    private var bufferingStartedAtMs = 0L
+    private var playingSinceMs = 0L
     private var pendingLanguage = "sw"
     private var pendingQuality = "Auto"
     private var lastHeightsKey = ""
@@ -82,6 +96,7 @@ class NativeStreamPlayer(
     private val tick = object : Runnable {
         override fun run() {
             if (released) return
+            checkPlaybackHealth()
             emitState(force = false)
             mainHandler.postDelayed(this, 800)
         }
@@ -102,7 +117,7 @@ class NativeStreamPlayer(
 
     fun detach() {
         released = true
-        mainHandler.removeCallbacks(tick)
+        mainHandler.removeCallbacksAndMessages(null)
         methodChannel.setMethodCallHandler(null)
         eventChannel.setStreamHandler(null)
         eventSink = null
@@ -121,17 +136,28 @@ class NativeStreamPlayer(
                 }
             }
             "play" -> {
-                exoPlayer?.playWhenReady = true
+                val player = exoPlayer
+                if (player != null) {
+                    if (player.playbackState == Player.STATE_ENDED || player.playbackState == Player.STATE_IDLE) {
+                        player.seekToDefaultPosition()
+                        player.prepare()
+                    }
+                    player.playWhenReady = true
+                    lastProgressAtMs = SystemClock.elapsedRealtime()
+                }
                 result.success(null)
             }
             "pause" -> {
                 exoPlayer?.playWhenReady = false
+                bufferingStartedAtMs = 0L
+                playingSinceMs = 0L
                 result.success(null)
             }
             "seek" -> {
                 val seconds = call.argument<Number>("seconds")?.toDouble() ?: 0.0
                 val targetMs = if (seconds.isFinite() && seconds >= 0) (seconds * 1000).toLong() else 0L
                 exoPlayer?.seekTo(targetMs)
+                lastProgressAtMs = SystemClock.elapsedRealtime()
                 result.success(null)
             }
             "setMuted" -> {
@@ -220,6 +246,7 @@ class NativeStreamPlayer(
         val clearKey = call.argument<String>("clearKey").orEmpty()
         val licenseUrl = call.argument<String>("licenseUrl").orEmpty()
         val formatHint = call.argument<String>("format")?.lowercase().orEmpty()
+        liveStreamHint = call.argument<Boolean>("liveStream") ?: true
         pendingQuality = call.argument<String>("quality")?.takeIf { it.isNotBlank() } ?: "Auto"
         pendingLanguage = if ((call.argument<String>("language") ?: "sw").lowercase().startsWith("en")) {
             "en"
@@ -227,10 +254,15 @@ class NativeStreamPlayer(
             "sw"
         }
 
-        val minBuf = (call.argument<Number>("minBufferMs")?.toInt() ?: MIN_BUFFER_MS).coerceIn(5_000, 120_000)
-        val maxBuf = (call.argument<Number>("maxBufferMs")?.toInt() ?: MAX_BUFFER_MS).coerceAtLeast(minBuf)
-        val playBuf = (call.argument<Number>("bufferForPlaybackMs")?.toInt() ?: BUFFER_FOR_PLAYBACK_MS).coerceIn(250, minBuf)
-        val rebuf = (call.argument<Number>("bufferForPlaybackAfterRebufferMs")?.toInt() ?: BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS).coerceIn(500, minBuf)
+        // Bounded, mobile-safe buffer settings: avoids both instant underruns (500ms) and
+        // OOM crashes / aggressive server rate-limiting from huge 60–90s unbounded buffers.
+        val minBuf = (call.argument<Number>("minBufferMs")?.toInt() ?: MIN_BUFFER_MS).coerceIn(10_000, 30_000)
+        val maxBuf = (call.argument<Number>("maxBufferMs")?.toInt() ?: MAX_BUFFER_MS).coerceIn(minBuf, 45_000)
+        val playBuf = (call.argument<Number>("bufferForPlaybackMs")?.toInt() ?: BUFFER_FOR_PLAYBACK_MS)
+            .coerceIn(1_000, minOf(4_000, minBuf))
+        val rebuf = (call.argument<Number>("bufferForPlaybackAfterRebufferMs")?.toInt()
+            ?: BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS)
+            .coerceIn(2_000, minOf(8_000, minBuf))
 
         currentUrl = url
         currentHeaders = headers
@@ -246,18 +278,23 @@ class NativeStreamPlayer(
         triedPageHeaders = headers.keys.any { it.equals("Referer", ignoreCase = true) }
         triedBareHeaders = !triedPageHeaders
         triedOtherFormat = false
-        Log.i(TAG, "open format=$currentFormat headerKeys=${headers.keys.sorted()}")
+        hasStartedPlayback = false
+        recoveries = 0
+        recoveryPending = false
+        lastPositionMs = C.TIME_UNSET
+        lastProgressAtMs = SystemClock.elapsedRealtime()
+        bufferingStartedAtMs = 0L
+        playingSinceMs = 0L
+        lastHeightsKey = ""
+        Log.i(TAG, "open format=$currentFormat live=$liveStreamHint headerKeys=${headers.keys.sorted()}")
 
         releasePlayer()
         if (mine != session) return -1
 
-        val entry = textureRegistry.createSurfaceTexture()
-        val surfaceTexture = entry.surfaceTexture()
-        surfaceTexture.setDefaultBufferSize(1920, 1080)
-        val videoSurface = Surface(surfaceTexture)
-        textureEntry = entry
-        surface = videoSurface
-        activeTextureId = entry.id()
+        val producer = textureRegistry.createSurfaceProducer()
+        producer.setSize(1920, 1080)
+        surfaceProducer = producer
+        activeTextureId = producer.id()
 
         val selector = DefaultTrackSelector(
             context,
@@ -277,8 +314,9 @@ class NativeStreamPlayer(
 
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(minBuf, maxBuf, playBuf, rebuf)
-            .setPrioritizeTimeOverSizeThresholds(true)
-            .setBackBuffer(BACK_BUFFER_MS, true)
+            .setTargetBufferBytes(TARGET_BUFFER_BYTES)
+            .setPrioritizeTimeOverSizeThresholds(false)
+            .setBackBuffer(BACK_BUFFER_MS, false)
             .build()
 
         val renderers = DefaultRenderersFactory(context).apply {
@@ -293,7 +331,22 @@ class NativeStreamPlayer(
             .setWakeMode(C.WAKE_MODE_LOCAL)
             .setHandleAudioBecomingNoisy(true)
             .build()
-        player.setVideoSurface(videoSurface)
+
+        producer.setCallback(object : TextureRegistry.SurfaceProducer.Callback {
+            override fun onSurfaceAvailable() {
+                if (mine == session && !released) {
+                    exoPlayer?.setVideoSurface(producer.surface)
+                }
+            }
+
+            override fun onSurfaceCleanup() {
+                if (mine == session) {
+                    exoPlayer?.clearVideoSurface()
+                }
+            }
+        })
+
+        player.setVideoSurface(producer.surface)
         player.setAudioAttributes(
             AudioAttributes.Builder()
                 .setUsage(C.USAGE_MEDIA)
@@ -305,8 +358,6 @@ class NativeStreamPlayer(
         player.addListener(this)
         player.playWhenReady = true
         exoPlayer = player
-        recoveries = 0
-        lastHeightsKey = ""
 
         if (mine != session) {
             releasePlayer()
@@ -319,7 +370,7 @@ class NativeStreamPlayer(
         mainHandler.removeCallbacks(tick)
         mainHandler.postDelayed(tick, 800)
         emitState(force = true)
-        return entry.id()
+        return producer.id()
     }
 
     private fun buildMediaItem(
@@ -334,15 +385,25 @@ class NativeStreamPlayer(
         when (format) {
             Format.HLS -> {
                 builder.setMimeType("application/x-mpegurl")
+                // Let ExoPlayer compute live target offset from the stream's own sliding window
+                // instead of forcing 15s (which overflows 10–15s live playlists and causes
+                // BehindLiveWindowException after a few seconds).
                 builder.setLiveConfiguration(
                     MediaItem.LiveConfiguration.Builder()
-                        .setTargetOffsetMs(15_000)
-                        .setMinOffsetMs(2_000)
-                        .setMaxOffsetMs(60_000)
+                        .setMinPlaybackSpeed(0.97f)
+                        .setMaxPlaybackSpeed(1.03f)
                         .build(),
                 )
             }
-            Format.DASH -> builder.setMimeType("application/dash+xml")
+            Format.DASH -> {
+                builder.setMimeType("application/dash+xml")
+                builder.setLiveConfiguration(
+                    MediaItem.LiveConfiguration.Builder()
+                        .setMinPlaybackSpeed(0.97f)
+                        .setMaxPlaybackSpeed(1.03f)
+                        .build(),
+                )
+            }
             Format.PROGRESSIVE -> {
                 val path = url.substringBefore('?').substringBefore('#').lowercase()
                 when {
@@ -444,7 +505,7 @@ class NativeStreamPlayer(
     }
 
     private fun loadSource(player: ExoPlayer, headers: Map<String, String>, format: Format) {
-        val dataSource = StreamHttpClient.cachedDataSourceFactory(context, headers)
+        val dataSource = StreamHttpClient.dataSourceFactory(headers)
         val mediaItem = buildMediaItem(
             currentUrl,
             format,
@@ -455,13 +516,12 @@ class NativeStreamPlayer(
         )
         val factory = when (format) {
             Format.DASH -> DashMediaSource.Factory(dataSource)
-                .setFallbackTargetLiveOffsetMs(12_000)
-                .setLoadErrorHandlingPolicy(retryPolicy())
+                .setLoadErrorHandlingPolicy(adaptiveRetryPolicy())
             Format.HLS -> HlsMediaSource.Factory(dataSource)
                 .setAllowChunklessPreparation(false)
-                .setLoadErrorHandlingPolicy(hlsRetryPolicy())
+                .setLoadErrorHandlingPolicy(adaptiveRetryPolicy())
             Format.PROGRESSIVE -> ProgressiveMediaSource.Factory(dataSource)
-                .setLoadErrorHandlingPolicy(retryPolicy())
+                .setLoadErrorHandlingPolicy(adaptiveRetryPolicy())
         }
         attachDrm(factory, currentDrm, currentClearKey, currentLicenseUrl, headers)
         player.setMediaSource(factory.createMediaSource(mediaItem))
@@ -552,24 +612,166 @@ class NativeStreamPlayer(
         }
     }
 
-    private fun retryPolicy(): LoadErrorHandlingPolicy = DefaultLoadErrorHandlingPolicy(6)
-
-    private fun hlsRetryPolicy(): LoadErrorHandlingPolicy {
-        return object : DefaultLoadErrorHandlingPolicy(3) {
+    /**
+     * Context-aware retry policy:
+     * - Before playback starts: fail fast on 401/403/404/410 so header/format fallback runs quickly.
+     * - During active playback: tolerate transient 404s (live CDN segment propagation lag) and
+     *   mobile network blips up to 6 retries, while failing fast on 401/403/410 so Flutter can
+     *   immediately refresh an expired stream token.
+     */
+    private fun adaptiveRetryPolicy(): LoadErrorHandlingPolicy {
+        return object : DefaultLoadErrorHandlingPolicy(6) {
             override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
                 val code = (loadErrorInfo.exception as? HttpDataSource.InvalidResponseCodeException)?.responseCode
-                if (code == 403 || code == 404 || code == 410 || loadErrorInfo.errorCount >= 3) return C.TIME_UNSET
-                return super.getRetryDelayMsFor(loadErrorInfo)
+                if (code == 401 || code == 403 || code == 410) {
+                    return C.TIME_UNSET
+                }
+                if (code == 404) {
+                    if (!hasStartedPlayback) return C.TIME_UNSET
+                    // Live edge segments sometimes 404 momentarily before origin-to-edge propagation.
+                    return if (loadErrorInfo.errorCount <= 3) {
+                        (loadErrorInfo.errorCount * 700L).coerceAtMost(2_500L)
+                    } else {
+                        C.TIME_UNSET
+                    }
+                }
+                val maxRetries = if (hasStartedPlayback) 6 else 3
+                if (loadErrorInfo.errorCount > maxRetries) return C.TIME_UNSET
+                return (loadErrorInfo.errorCount * 800L).coerceAtMost(4_000L)
+            }
+
+            override fun getMinimumLoadableRetryCount(dataType: Int): Int {
+                return if (hasStartedPlayback) 6 else 3
             }
         }
     }
 
+    private fun isLikelyLive(player: ExoPlayer): Boolean {
+        val dur = player.duration
+        return liveStreamHint ||
+            player.isCurrentMediaItemLive ||
+            !player.isCurrentMediaItemSeekable ||
+            dur == C.TIME_UNSET ||
+            dur <= 0L
+    }
+
+    private fun checkPlaybackHealth() {
+        val player = exoPlayer ?: return
+        if (recoveryPending || !player.playWhenReady) return
+        val now = SystemClock.elapsedRealtime()
+        val pos = player.currentPosition
+
+        if (player.isPlaying) {
+            if (!hasStartedPlayback && (pos > 0L || player.playbackState == Player.STATE_READY)) {
+                hasStartedPlayback = true
+            }
+            if (pos != lastPositionMs) {
+                lastPositionMs = pos
+                lastProgressAtMs = now
+                bufferingStartedAtMs = 0L
+                if (playingSinceMs == 0L) playingSinceMs = now
+                if (recoveries > 0 && (now - playingSinceMs) >= HEALTHY_RESET_MS) {
+                    recoveries = 0
+                }
+            } else if (hasStartedPlayback && isLikelyLive(player) && lastProgressAtMs > 0L &&
+                (now - lastProgressAtMs) >= POSITION_FREEZE_MS
+            ) {
+                Log.w(TAG, "watchdog: live position frozen for ${now - lastProgressAtMs}ms, recovering")
+                scheduleLiveRecovery(reloadSource = true, reason = "position_frozen")
+            }
+        } else if (player.playbackState == Player.STATE_BUFFERING) {
+            playingSinceMs = 0L
+            if (bufferingStartedAtMs == 0L) bufferingStartedAtMs = now
+            if (hasStartedPlayback && isLikelyLive(player) &&
+                (now - bufferingStartedAtMs) >= BUFFER_STALL_MS
+            ) {
+                Log.w(TAG, "watchdog: live buffering stalled for ${now - bufferingStartedAtMs}ms, recovering")
+                scheduleLiveRecovery(reloadSource = true, reason = "buffer_stall")
+            }
+        }
+    }
+
+    private fun scheduleLiveRecovery(reloadSource: Boolean, reason: String) {
+        val player = exoPlayer ?: return
+        if (recoveryPending) return
+        if (recoveries >= MAX_LIVE_RECOVERIES) {
+            Log.e(TAG, "live recovery exhausted ($reason)")
+            emitError("Mtandao umekatika. Tafadhali jaribu tena.", code = -1, needsRefresh = true)
+            return
+        }
+        val mine = session
+        recoveries++
+        recoveryPending = true
+        bufferingStartedAtMs = 0L
+        playingSinceMs = 0L
+        val delayMs = if (!reloadSource && recoveries == 1) 150L else (recoveries * 700L).coerceAtMost(3_000L)
+        Log.w(TAG, "recover live playback #$recoveries reason=$reason reload=$reloadSource delay=${delayMs}ms")
+        emit(
+            mapOf(
+                "type" to "state",
+                "textureId" to activeTextureId,
+                "playing" to false,
+                "buffering" to true,
+                "position" to (player.currentPosition.coerceAtLeast(0L) / 1000.0),
+                "duration" to 0.0,
+                "force" to true,
+            ),
+        )
+        mainHandler.postDelayed(
+            {
+                recoveryPending = false
+                if (released || mine != session) return@postDelayed
+                val active = exoPlayer ?: return@postDelayed
+                lastProgressAtMs = SystemClock.elapsedRealtime()
+                lastPositionMs = C.TIME_UNSET
+                if (reloadSource) {
+                    loadSource(active, currentHeaders, currentFormat)
+                } else {
+                    active.seekToDefaultPosition()
+                    active.prepare()
+                    active.playWhenReady = true
+                }
+            },
+            delayMs,
+        )
+    }
+
     override fun onPlaybackStateChanged(playbackState: Int) {
+        val player = exoPlayer
+        val now = SystemClock.elapsedRealtime()
+        when (playbackState) {
+            Player.STATE_READY -> {
+                bufferingStartedAtMs = 0L
+                if (player != null && player.playWhenReady) {
+                    hasStartedPlayback = true
+                    lastProgressAtMs = now
+                }
+            }
+            Player.STATE_BUFFERING -> {
+                if (bufferingStartedAtMs == 0L) bufferingStartedAtMs = now
+            }
+            Player.STATE_ENDED -> {
+                if (player != null && player.playWhenReady && hasStartedPlayback && isLikelyLive(player)) {
+                    // Live IPTV / HLS / TS servers often send a clean TCP EOF after 15–60s;
+                    // automatically reconnect instead of freezing on the last frame.
+                    scheduleLiveRecovery(reloadSource = true, reason = "state_ended")
+                    return
+                }
+            }
+        }
         emitState(force = true)
     }
 
     override fun onIsPlayingChanged(isPlaying: Boolean) {
-        if (isPlaying) recoveries = 0
+        val now = SystemClock.elapsedRealtime()
+        if (isPlaying) {
+            hasStartedPlayback = true
+            bufferingStartedAtMs = 0L
+            lastProgressAtMs = now
+            if (playingSinceMs == 0L) playingSinceMs = now
+        } else {
+            playingSinceMs = 0L
+        }
         emitState(force = true)
     }
 
@@ -590,6 +792,7 @@ class NativeStreamPlayer(
         emit(
             mapOf(
                 "type" to "tracks",
+                "textureId" to activeTextureId,
                 "qualities" to qualities,
                 "languages" to listOf("sw", "en"),
                 "activeQuality" to pendingQuality,
@@ -600,9 +803,11 @@ class NativeStreamPlayer(
 
     override fun onVideoSizeChanged(videoSize: VideoSize) {
         if (videoSize.width <= 0 || videoSize.height <= 0) return
+        surfaceProducer?.setSize(videoSize.width, videoSize.height)
         emit(
             mapOf(
                 "type" to "videoSize",
+                "textureId" to activeTextureId,
                 "width" to videoSize.width,
                 "height" to videoSize.height,
             ),
@@ -611,19 +816,51 @@ class NativeStreamPlayer(
 
     override fun onPlayerError(error: PlaybackException) {
         val player = exoPlayer
-        val recoverable = error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW ||
-            generateSequence(error as Throwable) { it.cause }
-                .any { it.javaClass.simpleName == "PlaylistResetException" }
-        if (player != null && recoverable && recoveries < 6) {
-            recoveries++
-            Log.w(TAG, "recover live playback #$recoveries")
-            player.seekToDefaultPosition()
-            player.prepare()
-            player.playWhenReady = true
+        val code = httpStatus(error)
+        val causeNames = generateSequence(error as Throwable) { it.cause }
+            .map { it.javaClass.simpleName }
+            .toSet()
+
+        // 1. Live window drift / playlist reset / playlist stuck: always recover live playback.
+        val isLiveWindowOrPlaylist =
+            error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW ||
+                "PlaylistResetException" in causeNames ||
+                "PlaylistStuckException" in causeNames
+        if (player != null && isLiveWindowOrPlaylist) {
+            val needReload = "PlaylistStuckException" in causeNames || recoveries >= 2
+            scheduleLiveRecovery(reloadSource = needReload, reason = "live_playlist_${error.errorCode}")
             return
         }
-        val code = httpStatus(error)
-        if (player != null && (code == 403 || code == 404) && !triedPageHeaders) {
+
+        // 2. Mid-stream failures (stream ALREADY played well before failing):
+        // NEVER scramble headers or flip HLS <-> Progressive on a stream that already worked!
+        if (player != null && hasStartedPlayback) {
+            if (code == 401 || code == 403 || code == 410) {
+                // Token or signed URL expired mid-stream -> tell Flutter to fetch a fresh stream URL.
+                Log.w(TAG, "mid-stream HTTP $code -> requesting fresh stream token")
+                emitError(error.message ?: "Stream token expired ($code)", code = code, needsRefresh = true)
+                return
+            }
+            val isMidStreamRecoverable =
+                error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
+                    error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ||
+                    error.errorCode == PlaybackException.ERROR_CODE_IO_UNSPECIFIED ||
+                    error.errorCode == PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE ||
+                    error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS ||
+                    error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED ||
+                    error.errorCode == PlaybackException.ERROR_CODE_DECODING_FAILED ||
+                    error.errorCode == PlaybackException.ERROR_CODE_AUDIO_TRACK_WRITE_FAILED ||
+                    error.errorCode == PlaybackException.ERROR_CODE_VIDEO_FRAME_PROCESSING_FAILED ||
+                    code == 404 ||
+                    (code != null && code >= 500)
+            if (isMidStreamRecoverable) {
+                scheduleLiveRecovery(reloadSource = true, reason = "mid_stream_${code ?: error.errorCode}")
+                return
+            }
+        }
+
+        // 3. Initial startup probing (only BEFORE playback has started):
+        if (player != null && !hasStartedPlayback && (code == 403 || code == 404) && !triedPageHeaders) {
             val withPage = pageHeaders(currentHeaders, currentUrl)
             if (withPage != null) {
                 triedPageHeaders = true
@@ -633,7 +870,7 @@ class NativeStreamPlayer(
                 return
             }
         }
-        if (player != null && code == 403 && !triedBareHeaders) {
+        if (player != null && !hasStartedPlayback && code == 403 && !triedBareHeaders) {
             val stripped = bareHeaders(currentHeaders)
             if (stripped != null) {
                 triedBareHeaders = true
@@ -647,19 +884,30 @@ class NativeStreamPlayer(
             error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED ||
             error.errorCode == PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED ||
             code == 404
-        if (player != null && badContainer && !triedOtherFormat && currentFormat != Format.DASH) {
+        if (player != null && !hasStartedPlayback && badContainer && !triedOtherFormat && currentFormat != Format.DASH) {
             triedOtherFormat = true
             currentFormat = if (currentFormat == Format.HLS) Format.PROGRESSIVE else Format.HLS
             Log.i(TAG, "retry format=$currentFormat after ${code ?: error.errorCode}")
             loadSource(player, currentHeaders, currentFormat)
             return
         }
+
         Log.e(TAG, "playback failed code=$code errorCode=${error.errorCode}", error)
+        emitError(
+            error.message ?: "Video haikuweza kuchezwa.",
+            code = code ?: error.errorCode,
+            needsRefresh = hasStartedPlayback || code == 401 || code == 403 || code == 410,
+        )
+    }
+
+    private fun emitError(message: String, code: Int, needsRefresh: Boolean) {
         emit(
             mapOf(
                 "type" to "error",
-                "message" to (error.message ?: "Video haikuweza kuchezwa."),
-                "code" to (code ?: error.errorCode),
+                "textureId" to activeTextureId,
+                "message" to message,
+                "code" to code,
+                "needsRefresh" to needsRefresh,
             ),
         )
     }
@@ -673,13 +921,14 @@ class NativeStreamPlayer(
 
     private fun emitState(force: Boolean) {
         val player = exoPlayer ?: return
-        val buffering = player.playbackState == Player.STATE_BUFFERING && !player.isPlaying
+        val buffering = recoveryPending || (player.playbackState == Player.STATE_BUFFERING && !player.isPlaying)
         emit(
             mapOf(
                 "type" to "state",
+                "textureId" to activeTextureId,
                 "playing" to player.isPlaying,
                 "buffering" to buffering,
-                "position" to player.currentPosition / 1000.0,
+                "position" to (player.currentPosition.coerceAtLeast(0L) / 1000.0),
                 "duration" to if (player.duration > 0 && player.duration != C.TIME_UNSET) {
                     player.duration / 1000.0
                 } else {
@@ -700,16 +949,16 @@ class NativeStreamPlayer(
     }
 
     private fun releasePlayer() {
-        mainHandler.removeCallbacks(tick)
+        mainHandler.removeCallbacksAndMessages(null)
+        recoveryPending = false
         exoPlayer?.removeListener(this)
         exoPlayer?.clearVideoSurface()
         exoPlayer?.release()
         exoPlayer = null
         trackSelector = null
-        surface?.release()
-        surface = null
-        textureEntry?.release()
-        textureEntry = null
+        surfaceProducer?.setCallback(null)
+        surfaceProducer?.release()
+        surfaceProducer = null
         activeTextureId = -1
     }
 
@@ -772,11 +1021,16 @@ class NativeStreamPlayer(
         private const val TAG = "MixMaxPlayer"
         private const val METHOD = "mixmax/native_player"
         private const val EVENTS = "mixmax/native_player_events"
-        private const val MIN_BUFFER_MS = 45_000
-        private const val MAX_BUFFER_MS = 90_000
-        private const val BUFFER_FOR_PLAYBACK_MS = 500
-        private const val BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS = 1_500
-        private const val BACK_BUFFER_MS = 30_000
+        private const val MIN_BUFFER_MS = 15_000
+        private const val MAX_BUFFER_MS = 30_000
+        private const val BUFFER_FOR_PLAYBACK_MS = 1_500
+        private const val BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS = 2_500
+        private const val BACK_BUFFER_MS = 5_000
+        private const val TARGET_BUFFER_BYTES = 16 * 1024 * 1024 // 16 MB heap cap
         private const val DEFAULT_MAX_HEIGHT = 480
+        private const val MAX_LIVE_RECOVERIES = 8
+        private const val BUFFER_STALL_MS = 12_000L
+        private const val POSITION_FREEZE_MS = 10_000L
+        private const val HEALTHY_RESET_MS = 8_000L
     }
 }

@@ -42,6 +42,8 @@ class NativeRadioPlayer(
     private var currentStationId = ""
     private var nowPlayingTitle = ""
     private var triedHlsFallback = false
+    private var hasStarted = false
+    private var recoveries = 0
     private var released = false
 
     fun attach() {
@@ -111,6 +113,8 @@ class NativeRadioPlayer(
         currentStationId = stationId
         nowPlayingTitle = ""
         triedHlsFallback = false
+        hasStarted = false
+        recoveries = 0
 
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(15_000, 45_000, 800, 2_000)
@@ -169,10 +173,28 @@ class NativeRadioPlayer(
     }
 
     override fun onPlaybackStateChanged(playbackState: Int) {
+        val player = exoPlayer
+        if (playbackState == Player.STATE_ENDED && player != null && player.playWhenReady &&
+            hasStarted && currentUrl.isNotEmpty() && recoveries < 6
+        ) {
+            recoveries++
+            val useHls = currentUrl.lowercase().contains(".m3u8") != triedHlsFallback
+            Log.w(TAG, "radio ended unexpectedly, reconnecting #$recoveries")
+            mainHandler.postDelayed({
+                if (!released && exoPlayer === player && currentUrl.isNotEmpty()) {
+                    loadStream(player, currentUrl, useHls)
+                }
+            }, (recoveries * 800L).coerceAtMost(3_000L))
+            return
+        }
         emitState()
     }
 
     override fun onIsPlayingChanged(isPlaying: Boolean) {
+        if (isPlaying) {
+            hasStarted = true
+            recoveries = 0
+        }
         emitState()
     }
 
@@ -189,6 +211,17 @@ class NativeRadioPlayer(
 
     override fun onPlayerError(error: PlaybackException) {
         val player = exoPlayer
+        if (player != null && hasStarted && currentUrl.isNotEmpty() && recoveries < 6) {
+            recoveries++
+            val useHls = currentUrl.lowercase().contains(".m3u8") != triedHlsFallback
+            Log.w(TAG, "radio mid-stream error (${error.errorCode}), reconnecting #$recoveries")
+            mainHandler.postDelayed({
+                if (!released && exoPlayer === player && currentUrl.isNotEmpty()) {
+                    loadStream(player, currentUrl, useHls)
+                }
+            }, (recoveries * 800L).coerceAtMost(3_000L))
+            return
+        }
         if (player != null && !triedHlsFallback && currentUrl.isNotEmpty()) {
             triedHlsFallback = true
             val wasHls = currentUrl.lowercase().contains(".m3u8")
@@ -232,6 +265,7 @@ class NativeRadioPlayer(
     }
 
     private fun releasePlayer() {
+        mainHandler.removeCallbacksAndMessages(null)
         exoPlayer?.removeListener(this)
         exoPlayer?.stop()
         exoPlayer?.release()

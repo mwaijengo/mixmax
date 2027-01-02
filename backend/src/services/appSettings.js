@@ -170,11 +170,25 @@ function clean(section, input) {
       out.networks = out.networks.map((n) => {
         const id = String(n?.id || '').trim().toLowerCase();
         if (!/^[a-z0-9_-]{2,20}$/.test(id)) throw new Error(`network id "${id}" must be 2-20 lowercase letters/numbers`);
-        const prefixes = (Array.isArray(n.prefixes) ? n.prefixes : String(n.prefixes || '').split(/[\s,]+/))
-          .map((p) => String(p).trim()).filter(Boolean);
-        for (const p of prefixes) if (!/^0\d{2}$/.test(p)) throw new Error(`prefix "${p}" for ${id} must look like 074`);
+        const rawPrefixes = Array.isArray(n.prefixes) ? n.prefixes : String(n.prefixes || '').split(/[\s,;|]+/);
+        const seen = new Set();
+        const prefixes = [];
+        for (const raw of rawPrefixes) {
+          let p = String(raw || '').replace(/[^\d]/g, '');
+          if (!p) continue;
+          if (p.startsWith('00255')) p = '0' + p.slice(5);
+          else if (p.startsWith('2550') && p.length >= 6) p = p.slice(3);
+          else if (p.startsWith('255') && p.length >= 5) p = '0' + p.slice(3);
+          else if (!p.startsWith('0') && (p.length === 2 || p.length === 3)) p = '0' + p;
+          if (!/^0\d{2,3}$/.test(p)) throw new Error(`prefix "${raw}" for ${id} must be 3 or 4 digits like 074 or 0742`);
+          if (!seen.has(p)) {
+            seen.add(p);
+            prefixes.push(p);
+          }
+        }
         return { id, name: String(n.name || id).trim().slice(0, 30), enabled: n.enabled !== false, prefixes };
       });
+      if (!out.networks.some((n) => n.enabled)) throw new Error('At least one payment network must stay enabled');
     }
   }
   return out;

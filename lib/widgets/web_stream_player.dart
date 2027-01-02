@@ -32,10 +32,11 @@ class WebStreamController {
     required String licenseUrl,
     String quality = 'Auto',
     String language = 'sw',
-    int minBufferMs = 45000,
-    int maxBufferMs = 90000,
-    int bufferForPlaybackMs = 500,
-    int bufferForPlaybackAfterRebufferMs = 1500,
+    bool liveStream = true,
+    int minBufferMs = 15000,
+    int maxBufferMs = 30000,
+    int bufferForPlaybackMs = 1500,
+    int bufferForPlaybackAfterRebufferMs = 2500,
   }) async {
     return _native.invokeMethod<int>('open', {
       'url': url,
@@ -46,6 +47,7 @@ class WebStreamController {
       'licenseUrl': licenseUrl,
       'quality': quality,
       'language': language,
+      'liveStream': liveStream,
       'minBufferMs': minBufferMs,
       'maxBufferMs': maxBufferMs,
       'bufferForPlaybackMs': bufferForPlaybackMs,
@@ -399,6 +401,9 @@ class _WebStreamPlayerState extends State<WebStreamPlayer> {
           _onError('HTTP $code — stream haipatikani.');
         }
       },
+      onRenderProcessGone: (_, detail) {
+        _onError('WebView renderer imezima, inajaribu tena...');
+      },
       onConsoleMessage: (_, msg) {
         if (kDebugMode && msg.messageLevel == ConsoleMessageLevel.ERROR) {
           final text = msg.message;
@@ -526,6 +531,9 @@ class _WebStreamPlayerState extends State<WebStreamPlayer> {
     let player = null;
     let lastStateAt = 0;
     let started = false;
+    let initializing = false;
+    let recoveries = 0;
+    let recovering = false;
     let preferredLang = 'sw';
     let preferredQuality = $initialQualityJson;
     let isBuffering = true;
@@ -651,10 +659,47 @@ class _WebStreamPlayerState extends State<WebStreamPlayer> {
       }
     });
     video.addEventListener('waiting', () => { isBuffering = true; emitState(true); });
-    video.addEventListener('playing', () => { isBuffering = false; emitState(true); });
+    video.addEventListener('playing', () => { isBuffering = false; recoveries = 0; emitState(true); });
     video.addEventListener('canplay', () => { isBuffering = false; emitState(true); });
-    ['play','pause','seeking','seeked','timeupdate','durationchange','ended']
+    video.addEventListener('ended', () => {
+      if (started && (!Number.isFinite(video.duration) || video.duration === Infinity)) {
+        recoverLive('ended');
+      } else {
+        emitState(true);
+      }
+    });
+    ['play','pause','seeking','seeked','timeupdate','durationchange']
       .forEach(name => video.addEventListener(name, () => emitState(name !== 'timeupdate')));
+
+    function recoverLive(reason) {
+      if (!player || recovering) return false;
+      if (recoveries >= 4) return false;
+      recoveries++;
+      recovering = true;
+      isBuffering = true;
+      emitState(true);
+      const delay = Math.min(recoveries * 1000, 3000);
+      setTimeout(async () => {
+        try {
+          if (!player) return;
+          await player.load($sourceJson);
+          applyQuality(preferredQuality);
+          await unmutePlay();
+          isBuffering = false;
+          emitState(true);
+        } catch (err) {
+          if (recoveries >= 4) {
+            call('playerError', errorText(err));
+          } else {
+            recovering = false;
+            recoverLive('retry');
+            return;
+          }
+        }
+        recovering = false;
+      }, delay);
+      return true;
+    }
 
     function isAdaptiveUrl(url) {
       var u = String(url || '').toLowerCase().split('?')[0].split('#')[0];
@@ -672,7 +717,8 @@ class _WebStreamPlayerState extends State<WebStreamPlayer> {
     }
 
     async function init() {
-      if (started) return;
+      if (started || initializing) return;
+      initializing = true;
       try {
         if (typeof shaka === 'undefined') throw new Error('Shaka haikupakiwa');
         shaka.polyfill.installAll();
@@ -696,7 +742,10 @@ class _WebStreamPlayerState extends State<WebStreamPlayer> {
             loadNative().catch(() => call('playerError', errorText(event)));
             return;
           }
-          if (fatal) call('playerError', errorText(event));
+          if (fatal) {
+            if (started && recoverLive('shaka_error')) return;
+            call('playerError', errorText(event));
+          }
         });
         player.addEventListener('trackschanged', emitTracks);
         player.addEventListener('variantchanged', emitTracks);
@@ -714,16 +763,17 @@ class _WebStreamPlayerState extends State<WebStreamPlayer> {
           abr: { enabled: true },
           preferredAudioLanguage: 'sw',
           streaming: {
-            bufferingGoal: 25,
-            rebufferingGoal: 1,
-            bufferBehind: 20,
+            bufferingGoal: 20,
+            rebufferingGoal: 2,
+            bufferBehind: 15,
+            ignoreTextStreamFailures: true,
             stallEnabled: true,
-            stallThreshold: 0.3,
+            stallThreshold: 1.0,
             gapDetectionThreshold: 0.5,
-            retryParameters: { maxAttempts: 8, baseDelay: 300, backoffFactor: 1.3, timeout: 15000 }
+            retryParameters: { maxAttempts: 8, baseDelay: 400, backoffFactor: 1.4, fuzzFactor: 0.5, timeout: 15000 }
           },
           manifest: {
-            retryParameters: { maxAttempts: 8, baseDelay: 400, backoffFactor: 1.5, timeout: 15000 }
+            retryParameters: { maxAttempts: 8, baseDelay: 400, backoffFactor: 1.5, fuzzFactor: 0.5, timeout: 15000 }
           },
           drm: { clearKeys: $clearKeysJson }
         });
@@ -735,6 +785,7 @@ class _WebStreamPlayerState extends State<WebStreamPlayer> {
         emitState(true);
         await unmutePlay();
       } catch (error) {
+        initializing = false;
         if (isAdaptiveUrl($sourceJson)) {
           call('playerError', errorText(error));
           return;
@@ -748,7 +799,7 @@ class _WebStreamPlayerState extends State<WebStreamPlayer> {
       }
     }
     document.addEventListener('flutterInAppWebViewPlatformReady', init, {once:true});
-    setTimeout(() => { if (!started) init(); }, 400);
+    setTimeout(() => { if (!started && !initializing) init(); }, 400);
   </script>
 </body>
 </html>
